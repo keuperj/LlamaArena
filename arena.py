@@ -275,9 +275,10 @@ def status():
         return {'models': c.execute('SELECT count(*) FROM models').fetchone()[0], 'capacity': 5}
 
 class CompletionError(ValueError):
-    def __init__(self, detail, retry=False):
+    def __init__(self, detail, retry=False, reasoning_only=False):
         super().__init__(detail)
         self.retry = retry
+        self.reasoning_only = reasoning_only
 
 def visible_answer(raw):
     try:
@@ -296,7 +297,7 @@ def visible_answer(raw):
         finish = 'unspecified'
     thinking = any(message.get(k) for k in ('thinking','reasoning','reasoning_content'))
     detail = f'no visible answer (finish={finish}, reasoning present={bool(thinking)})'
-    raise CompletionError(detail,finish=='length' or (thinking and finish in ('stop','unspecified')))
+    raise CompletionError(detail,finish=='length' or (thinking and finish in ('stop','unspecified')),reasoning_only=thinking)
 
 async def model_answer(m, text, timeout, notify=lambda state: None):
     url = urlsplit(m['url'])
@@ -310,8 +311,14 @@ async def model_answer(m, text, timeout, notify=lambda state: None):
             except CompletionError as exc:
                 if not exc.retry:
                     raise
-                notify('retrying: '+str(exc))
-                return await answer(client, m, text, max_tokens=app.state.retry_tokens)
+                options = {'max_tokens':app.state.retry_tokens}
+                # Limit this Ollama-compatible recovery option to Qwen3; do not
+                # change the user's prompt or require it of unrelated providers.
+                if exc.reasoning_only and m['model'].lower().rsplit('/',1)[-1].startswith('qwen3'):
+                    options['reasoning_effort'] = 'none'
+                settings = ', '.join(f'{k}={v}' for k,v in options.items())
+                notify(f'retrying: {exc}; {settings}')
+                return await answer(client, m, text, **options)
 
 async def answer(client, m, text, **options):
     url = m['url']

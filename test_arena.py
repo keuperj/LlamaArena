@@ -33,6 +33,11 @@ class Provider(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.end_headers()
+        if body['messages'][0]['content']=='reasoning budget test':
+            self.server.requests.append(body)
+            if body['model']=='qwen3.5:9b' and body.get('reasoning_effort')!='none':
+                self.wfile.write(b'{"choices":[{"message":{"content":"","reasoning":"hidden"},"finish_reason":"length"}]}')
+                return
         if body['messages'][0]['content']=='sensitive prompt':
             choice = ({'message':{'content':None,'reasoning_content':'private thoughts'},'finish_reason':'length'}
                       if not body.get('max_tokens') else {'message':{'content':[{'type':'text','text':'fixture-final-text-7429'}]}})
@@ -215,3 +220,20 @@ class ArenaTest(unittest.TestCase):
             with self.assertRaises(arena.CompletionError) as exc:
                 arena.visible_answer(raw)
             self.assertFalse(exc.exception.retry)
+
+    def test_qwen_reasoning_only_retry(self):
+        self.login();self.add(1);self.add(2)
+        with arena.db() as c:
+            c.execute("UPDATE models SET model='qwen3.5:9b' WHERE id=1")
+        self.provider.requests=[]
+        resp=self.c.post('/api/rounds',json={'prompt':'reasoning budget test'})
+        self.assertEqual(resp.status_code,201,resp.text)
+        self.assertEqual([a['text'] for a in resp.json()['answers']],['Mock answer']*2)
+        qwen=[r for r in self.provider.requests if r['model']=='qwen3.5:9b']
+        self.assertEqual(len(qwen),2)
+        self.assertNotIn('reasoning_effort',qwen[0]);self.assertEqual(qwen[1]['reasoning_effort'],'none')
+        self.assertEqual(qwen[1]['max_tokens'],arena.app.state.retry_tokens)
+        self.assertEqual(qwen[0]['messages'],qwen[1]['messages'])
+        other=[r for r in self.provider.requests if r['model']=='2']
+        self.assertEqual(len(other),1);self.assertNotIn('reasoning_effort',other[0])
+        self.assertIn('reasoning_effort=none',self.c.get('/ui/activity').text)

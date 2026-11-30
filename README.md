@@ -56,6 +56,8 @@ with httpx.Client(base_url='http://127.0.0.1:8000', timeout=930) as client:
 
 `GET /api/status` reports roster size; `GET /api/results` returns publication number, UTC timestamp and scores. Duplicate votes return 409, invalid tokens 403, unavailable models 502/504, and concurrency limits 429. The server assigns `agent` to API ballots and `human` to browser-flow ballots. This records **submission channel**, not proof of personhood. An automated browser can still use the human flow; one ballot per round does not mean one ballot per person.
 
+For Qwen3 provider IDs such as `qwen3.5:9b`, a reasoning-only retry also requests `reasoning_effort: "none"`. This asks compatible backends to spend the retry budget on the visible answer. The original prompt and first request are unchanged. The admin log records the requested settings; a backend that ignores them can still exhaust the budget.
+
 ## Storage and deployment
 
 SQLite defaults to `~/.local/share/llamaarena/arena.sqlite3`. Set `LLAMAARENA_DATA` to a dedicated owner-only directory (0700) to run a separate competition. Back up this directory securely: model keys are stored in plaintext inside the protected database. Prompts and answers are forwarded to model providers, not stored by the arena. Round mappings, token hashes, votes, timestamps, and published scores persist across restarts.
