@@ -6,8 +6,9 @@
 #channels label { display: inline-flex; align-items: center; gap: 6px; margin: 2px 12px 2px 0; color: var(--text); cursor: pointer; }
 #channels input { width: auto; margin: 0; accent-color: var(--green); }
 #clearKey { display: inline; width: auto; margin: 0; }
-.share-replay { display: flex; align-items: baseline; gap: .5rem; cursor: pointer; }
-.share-replay input { flex: none; width: auto; margin: 0; accent-color: var(--green); }
+#promptForm .share-replay { display: grid; grid-template-columns: 1rem minmax(0, 1fr); gap: .5rem; align-items: baseline; margin: 1rem 0; }
+#shareReplay { grid-area: 1 / 1; width: 1rem; height: 1rem; margin: 0; padding: 0; accent-color: var(--green); }
+.share-replay label { grid-area: 1 / 2; margin: 0; text-align: left; cursor: pointer; }
 .replay-prompt, #replayContent .reply:not(.formatted) { white-space: pre-wrap; overflow-wrap: anywhere; }
 #keyHint { display: block; margin-bottom: 12px; }
 #models .test-status { display: block; }

@@ -254,6 +254,32 @@ class ArenaTest(unittest.TestCase):
             self.assertEqual(tuple(c.execute('SELECT count(*),count(winner) FROM rounds').fetchone()),(5,0))
             self.assertEqual([r[0] for r in c.execute('SELECT prompt FROM replays ORDER BY id')],['shared comparison','public agent comparison'])
 
+    def test_replay_ballots_are_independent_human_votes(self):
+        self.login(); self.add(1); self.add(2)
+        agent=self.c.post('/api/rounds',json={'prompt':'cached'}).json()
+        live=self.c.post(f"/api/rounds/{agent['id']}/vote",json={'choice':'A','vote_token':agent['vote_token']}).json()
+        self.c.post('/ui/publish'); snapshot=self.c.get('/api/results').json()
+        item=self.c.get('/ui/replay').json(); self.assertIsNone(item['ballot'])
+        path=f"/ui/replay/{item['replay_id']}/vote"
+        self.assertEqual(self.c.post(path,json={'choice':'Z'}).status_code,422)
+        receipt=self.c.post(path,json={'choice':'B'}).json()
+        self.assertEqual(receipt,{'source':'human','winner':live['models']['B'],'models':live['models']})
+        self.assertEqual(self.c.post(path,json={'choice':'A'}).status_code,409)
+        self.assertEqual(self.c.get('/ui/replay').json()['ballot'],receipt)
+        self.assertEqual(self.c.get('/api/results').json(),snapshot)
+        scores=self.c.get('/ui/results-preview').json()['scores']
+        self.assertEqual({s['name']:(s['human'],s['agent']) for s in scores},
+                         {live['models']['A']:(0,1),live['models']['B']:(1,0)})
+        self.c.post('/ui/publish');self.assertEqual(self.c.get('/api/results').json()['scores'],scores)
+        self.c.cookies.clear();self.assertEqual(self.c.post(path,json={'choice':'A'}).status_code,403)
+        self.assertIsNone(self.c.get('/ui/replay').json()['ballot'])
+        self.assertEqual(self.c.post(path,json={'choice':'A'}).status_code,200)
+        self.c.post('/ui/rounds',json={'prompt':'own','share_replay':True})
+        with arena.db() as c:
+            own_id=c.execute('SELECT id FROM replays WHERE prompt=?',('own',)).fetchone()[0]
+            self.assertEqual(c.execute('SELECT count(*) FROM replay_votes').fetchone()[0],2)
+        self.assertEqual(self.c.post(f'/ui/replay/{own_id}/vote',json={'choice':'A'}).status_code,404)
+
     def test_incomplete_and_malformed_replies(self):
         for raw in [b'not JSON',b'{"choices":[]}',b'{"choices":[{"message":{"content":null},"finish_reason":"content_filter"}]}']:
             with self.assertRaises(arena.CompletionError) as exc:

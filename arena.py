@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS models(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT N
 CREATE TABLE IF NOT EXISTS rounds(id TEXT PRIMARY KEY, secret TEXT NOT NULL, source TEXT NOT NULL CHECK(source IN ('human','agent')), choices TEXT NOT NULL, winner INTEGER REFERENCES models(id), voted_at TEXT);
 CREATE TABLE IF NOT EXISTS publications(id INTEGER PRIMARY KEY, published_at TEXT DEFAULT CURRENT_TIMESTAMP, scores TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS replays(id INTEGER PRIMARY KEY, round_id TEXT UNIQUE NOT NULL REFERENCES rounds(id), owner TEXT NOT NULL, prompt TEXT NOT NULL, answers TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS replay_votes(replay_id INTEGER NOT NULL REFERENCES replays(id), voter TEXT NOT NULL, winner INTEGER NOT NULL REFERENCES models(id), voted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(replay_id,voter));
 CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT DEFAULT CURRENT_TIMESTAMP, source TEXT, event TEXT, ref TEXT, detail TEXT, error INTEGER);
 '''
 
@@ -143,8 +144,10 @@ class Prompt(Strict):
 class BrowserPrompt(Prompt):
     share_replay: bool = Field(default=False, strict=True)
 
-class Vote(Strict):
+class ReplayChoice(Strict):
     choice: str
+
+class Vote(ReplayChoice):
     vote_token: str = Field(max_length=128)
 
 def web_only(r):
@@ -287,20 +290,45 @@ def status(request: Request, response: Response):
                 'cached_prompts': available(c,replay_owner(request))}
 
 @app.get('/ui/replay', include_in_schema=False)
-async def replay(request: Request):
+async def replay(request: Request, response: Response):
     web_only(request)
-    owner = replay_owner(request)
+    owner = browser_owner(request,response)
+    response.headers['Cache-Control']='no-store'
     with db() as c:
         c.execute('BEGIN')
         count = available(c,owner)
         if not count:
             raise HTTPException(404,'No shared prompts from other participants are available yet.')
-        row = c.execute('''SELECT prompt,answers,source FROM replays JOIN rounds ON rounds.id=replays.round_id
+        row = c.execute('''SELECT replays.id,prompt,answers,source,choices FROM replays JOIN rounds ON rounds.id=replays.round_id
                            WHERE owner != ? ORDER BY replays.id LIMIT 1 OFFSET ?''',(owner,secrets.randbelow(count))).fetchone()
+        previous = c.execute('SELECT winner FROM replay_votes WHERE replay_id=? AND voter=?',(row['id'],owner)).fetchone()
+        ballot = vote_receipt(c,json.loads(row['choices']),previous['winner'],'human') if previous else None
     answers = json.loads(row['answers'])
     await render_answers(answers)
-    return JSONResponse({'prompt':row['prompt'],'answers':answers,'source':row['source'],'cached_prompts':count},
-                        headers={'Cache-Control':'no-store'})
+    return {'prompt':row['prompt'],'answers':answers,'source':row['source'],'cached_prompts':count,
+            'replay_id':row['id'],'ballot':ballot}
+
+@app.post('/ui/replay/{replay_id}/vote', include_in_schema=False)
+def replay_vote(replay_id: int, body: ReplayChoice, request: Request):
+    web_only(request)
+    if not request.cookies.get('arena_replay'):
+        raise HTTPException(403,'Open a replay with browser cookies enabled before voting.')
+    voter = replay_owner(request)
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        row = c.execute('''SELECT owner,choices FROM replays JOIN rounds ON rounds.id=round_id
+                           WHERE replays.id=? AND owner != ?''',(replay_id,voter)).fetchone()
+        if not row:
+            raise HTTPException(404,'Replay unavailable.')
+        choices = json.loads(row['choices'])
+        if body.choice not in choices:
+            raise HTTPException(422,'Unknown choice.')
+        winner = choices[body.choice]
+        inserted = c.execute('''INSERT INTO replay_votes(replay_id,voter,winner) VALUES(?,?,?)
+                                ON CONFLICT(replay_id,voter) DO NOTHING''',(replay_id,voter,winner))
+        if not inserted.rowcount:
+            raise HTTPException(409,'This browser already voted on this replay.')
+        return vote_receipt(c,choices,winner,'human')
 
 class CompletionError(ValueError):
     def __init__(self, detail, retry=False, reasoning_only=False):
@@ -483,6 +511,9 @@ async def human_round(body: BrowserPrompt, request: Request, response: Response)
 def shared_owner(body, request, response):
     if not body.share_replay:
         return None
+    return browser_owner(request,response)
+
+def browser_owner(request, response):
     token = request.cookies.get('arena_replay') or secrets.token_urlsafe(32)
     response.set_cookie('arena_replay',token,max_age=365*86400,httponly=True,
                         secure=request.url.scheme=='https',samesite='strict')
@@ -530,8 +561,11 @@ def cast(rid, body, source):
         if body.choice not in choices:
             raise HTTPException(422,'Unknown choice.')
         c.execute('UPDATE rounds SET winner=?, voted_at=CURRENT_TIMESTAMP WHERE id=?',(choices[body.choice],rid))
-        names = dict(c.execute('SELECT id,name FROM models'))
-        return {'source':source,'winner':names[choices[body.choice]],'models':{k:names[v] for k,v in choices.items()}}
+        return vote_receipt(c,choices,choices[body.choice],source)
+
+def vote_receipt(c,choices,winner,source):
+    names = dict(c.execute('SELECT id,name FROM models'))
+    return {'source':source,'winner':names[winner],'models':{k:names[v] for k,v in choices.items()}}
 
 @app.post('/api/rounds/{rid}/vote')
 def agent_vote(rid: str, body: Vote):
@@ -543,10 +577,13 @@ def human_vote(rid: str, body: Vote, request: Request):
     return cast(rid,body,'human')
 
 def collected_scores(c):
-    return [dict(r) for r in c.execute('''SELECT name, count(winner) AS total,
+    return [dict(r) for r in c.execute('''WITH ballots AS (
+        SELECT winner,source FROM rounds WHERE winner IS NOT NULL
+        UNION ALL SELECT winner,'human' FROM replay_votes)
+        SELECT name, count(winner) AS total,
         count(CASE WHEN source='human' THEN 1 END) AS human,
         count(CASE WHEN source='agent' THEN 1 END) AS agent
-        FROM models LEFT JOIN rounds ON winner=models.id GROUP BY models.id ORDER BY total DESC,name''')]
+        FROM models LEFT JOIN ballots ON winner=models.id GROUP BY models.id ORDER BY total DESC,name''')]
 
 @app.get('/ui/results-preview', include_in_schema=False)
 def results_preview(request: Request):

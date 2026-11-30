@@ -131,7 +131,26 @@ $('#replayButton').onclick=action(async()=>{
   cacheCount(d.cached_prompts);
   const prompt=node('p',d.prompt);prompt.className='replay-prompt';
   out.append(node('h3',`Shared ${d.source==='agent'?'agent':'human'} prompt`),prompt);
-  for(const a of d.answers){const card=node('article','');card.className='card';card.append(node('h3','Answer '+a.choice),renderAnswer(a));out.append(card)}
+  const status=node('p','Choose the best answer to cast a human replay vote.');status.setAttribute('role','status');out.append(status);
+  const cards=[];
+  function reveal(ballot){
+    for(const {choice,title,button} of cards){
+      title.textContent=`Answer ${choice} · ${ballot.models[choice]}`;button.disabled=true;
+      if(ballot.models[choice]===ballot.winner)button.textContent='Your choice ✓';
+    }
+    status.textContent=`Replay vote recorded for ${ballot.winner}.`;
+  }
+  for(const a of d.answers){
+    const card=node('article',''),title=node('h3','Answer '+a.choice),button=node('button','Vote for '+a.choice);
+    card.className='card';button.type='button';cards.push({choice:a.choice,title,button});
+    button.onclick=async()=>{
+      cards.forEach(c=>c.button.disabled=true);
+      try{reveal(await api(`/ui/replay/${d.replay_id}/vote`,'POST',{choice:a.choice}))}
+      catch(e){status.textContent=e.message;if(e.status!==409)cards.forEach(c=>c.button.disabled=false)}
+    };
+    card.append(title,renderAnswer(a),button);out.append(card);
+  }
+  if(d.ballot)reveal(d.ballot);
 });
 
 async function init(){
