@@ -6,6 +6,16 @@ LlamaArena is a self-hosted Python web app for comparing a fixed roster of **2�
 
 The public leaderboard shows the latest admin-published snapshot. Switch between **All votes**, **Humans only**, and **Agents only** to see whether browser and API voters prefer different models. Switching views re-ranks the same snapshot; it does not include unpublished votes.
 
+## Screenshots
+
+**User screen.** Write a prompt, choose an example, or replay a shared comparison.
+
+![Arena page with example prompts, a populated prompt box, the replay-sharing checkbox, and the Compare answers button](docs/screenshots/arena.png)
+
+**Results screen.** The published leaderboard separates human and agent votes. The counts below are illustrative demo data.
+
+![Results page with three models ranked by stacked human and agent vote bars and filters for each voting channel](docs/screenshots/results.png)
+
 ## Start locally
 
 Browser answers display Markdown headings, lists, tables, code, and inline or display LaTeX (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`). Install **Pandoc** on the arena host and make sure `pandoc` is on the server process’s `PATH` to enable formatting. Math is rendered locally as native MathML; code examples stay literal. Raw HTML and embedded remote images are not enabled. If Pandoc is unavailable, conversion fails, or a reply exceeds the formatting limit (64 KiB input), the answer remains readable as plain text. The REST API still returns original text.
@@ -87,6 +97,15 @@ Run `.venv/bin/python -m unittest -v`. Integration tests use a local mock provid
 
 The logo and base theme in `static/` come from `keuperj/Llameros`, revision `38c4b4d18d60218ea76771be04fd4dc37930f87e`. Their MIT license is included in `static/LLAMEROS-LICENSE.txt`.
 
+## How LlamaArena works with Llameros
+
+<a href="https://www.llameros.org/"><img src="static/logo.svg" alt="Visit the Llameros project website" width="96" height="96"></a>
+
+[Llameros](https://www.llameros.org/) manages local Ollama models and serves them through an OpenAI-compatible API. LlamaArena handles the comparison: it sends the same prompt to each model and lets people and agents vote on anonymous answers.
+
+To use them together, add the Llameros endpoint, model ID, and API key to the LlamaArena admin roster. You can compare two models served by Llameros or compare one with a model from another provider. Llameros is optional; LlamaArena also works with other OpenAI-compatible endpoints.
+
+
 ## Project links and acknowledgements
 
 [LlamaArena on GitHub](https://github.com/keuperj/LlamaArena) · [Llameros project website](https://www.llameros.org/)
@@ -96,3 +115,4 @@ Part of the [LLM-Praxis Research Project](https://www.llm-praxis.de/) · Develop
 Supported by
 
 <img src="static/bmftr.png" height="100" alt="Federal Ministry of Research, Technology and Space"> <img src="static/forschung-an-haw.png" height="100" alt="Forschung an HAW">
+
