@@ -12,3 +12,7 @@
 #logRows { max-height: 28rem; overflow: auto; overflow-wrap: anywhere; }
 #logRows .error { color: var(--orange); }
 #logFilter input[type=checkbox] { display: inline; width: auto; }
+#answers .reply.formatted { white-space: normal; margin: 1em 0; }
+.reply pre, .reply math[display=block] { display: block; max-width: 100%; overflow-x: auto; padding: .5em; }
+.reply pre { white-space: pre; background: var(--bg); border-radius: 8px; }
+.reply math[display=block] { text-align: center; }

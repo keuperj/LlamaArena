@@ -8,6 +8,8 @@ The public leaderboard shows the latest admin-published snapshot. Switch between
 
 ## Start locally
 
+Browser answers display Markdown headings, lists, tables, code, and inline or display LaTeX (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`). Install **Pandoc** on the arena host and make sure `pandoc` is on the server process’s `PATH` to enable formatting. Math is rendered locally as native MathML; code examples stay literal. Raw HTML and embedded remote images are not enabled. If Pandoc is unavailable, conversion fails, or a reply exceeds the formatting limit (64 KiB input), the answer remains readable as plain text. The REST API still returns original text.
+
 Use Python 3.11+ on Linux with PAM and a working `login` PAM service. Run as your **ordinary user**, not root or sudo. From the repository:
 
 ```sh

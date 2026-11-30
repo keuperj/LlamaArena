@@ -23,6 +23,7 @@ from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
+from render_answers import render_answers
 
 STATIC = Path(__file__).resolve().parent / 'static'
 OWNER = pwd.getpwuid(os.getuid()).pw_name
@@ -456,6 +457,7 @@ async def stream_round(body: Prompt, request: Request):
         async def run():
             try:
                 result = await compare(body,'human',queue.put_nowait)
+                await render_answers(result['answers'])
                 queue.put_nowait({'type':'result','round':result})
             except HTTPException as exc:
                 queue.put_nowait({'type':'error','detail':exc.detail})
