@@ -115,7 +115,9 @@ class ArenaTest(unittest.TestCase):
         fields = {'name':'Local TLS','model':'local','url':f'https://localhost:{server.server_port}/v1','key':'private'}
         self.assertEqual(self.c.post('/ui/models',json=fields).status_code,201)
         path = '/ui/models/1'
-        self.assertEqual(self.c.post(path+'/test').status_code,502)
+        failed = self.c.post(path+'/test')
+        self.assertEqual(failed.status_code,502)
+        self.assertIn('Trusted TLS certificate',failed.json()['detail'])
         self.assertEqual(self.c.put(path,json={**fields,'tls_cert':key.read_text()}).status_code,422)
         fields['tls_cert'] = cert.read_text()
         self.assertEqual(self.c.put(path,json=fields).status_code,200)
@@ -125,7 +127,9 @@ class ArenaTest(unittest.TestCase):
         self.c.delete('/ui/models/2'); self.add(2)
         self.assertEqual(self.c.post('/api/rounds',json={'prompt':'test'}).status_code,201)
         self.assertEqual(self.c.put(path,json={**fields,'url':fields['url'].replace('localhost','127.0.0.1')}).status_code,200)
-        self.assertEqual(self.c.post(path+'/test').status_code,502)  # hostname still checked
+        failed = self.c.post(path+'/test')
+        self.assertEqual(failed.status_code,502)
+        self.assertIn('mismatch',failed.json()['detail'].lower())
         self.assertEqual(self.c.put(path,json={**fields,'tls_cert':''}).status_code,200)
         self.assertEqual(self.c.post(path+'/test').status_code,502)
 

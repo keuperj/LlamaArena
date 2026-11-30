@@ -269,8 +269,16 @@ async def test_model(mid: int, request: Request):
         raise HTTPException(504, 'Model test timed out.')
     except httpx.HTTPStatusError as exc:
         raise HTTPException(502, f'Provider returned HTTP {exc.response.status_code}. Check the endpoint, model ID and key.')
-    except httpx.RequestError:
-        raise HTTPException(502, 'Could not contact the provider. Check the endpoint, connection and TLS certificate.')
+    except httpx.RequestError as exc:
+        cause = exc
+        while cause is not None:
+            if isinstance(cause, ssl.SSLCertVerificationError):
+                detail = f'TLS verification failed: {cause.verify_message}.'
+                if cause.verify_code in (18, 19, 20, 21):
+                    detail += ' In Edit settings, paste the verified public PEM into Trusted TLS certificate and save.'
+                raise HTTPException(502, detail) from exc
+            cause = cause.__cause__ or cause.__context__
+        raise HTTPException(502, 'Could not contact the provider. Check the endpoint, connection and TLS configuration.')
     except (ValueError, KeyError, IndexError, TypeError, httpx.InvalidURL):
         raise HTTPException(502, 'Invalid endpoint, key encoding or chat completion response.')
     return {'ok': True, 'elapsed_ms': round((time.monotonic() - started) * 1000)}
