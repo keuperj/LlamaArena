@@ -34,6 +34,10 @@ In **Admin → Edit settings** (or when adding a model), paste the endpoint’s 
 
 Interactive schema: `/docs`; machine-readable schema: `/openapi.json`. No credentials needed to create a round. Each returned token authorizes exactly one ballot for that round. Keep it private.
 
+The browser shows live progress for each anonymous answer slot (queued, querying, retrying, answered, failed); real names are revealed only after voting. The agent API remains synchronous. If a provider returns no visible text and indicates a length limit or reasoning-only output, the arena retries **once** within the original timeout with `max_tokens=2048`. This can incur an additional generation charge. Set `LLAMAARENA_RETRY_TOKENS` (1–4096) to match the provider key’s allowance. Reasoning fields are never substituted for an answer. Both text strings and arrays of text parts are supported.
+
+**Admin → Activity and errors** shows the latest 10,000 events across restarts. Refresh the log, filter by round reference or errors, and page back through older events. It records page and application requests, votes, admin actions, and per-model timing/outcomes, not individual identities, prompts, reasoning, replies, raw provider bodies, or credentials. Static assets and log reads are excluded. Activity before this feature was installed is not backfilled.
+
 ```python
 import httpx
 

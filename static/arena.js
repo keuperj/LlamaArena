@@ -38,8 +38,18 @@ function modelRow(m){
 async function admin(){
   let d;try{d=await api('/ui/admin')}catch(e){if(e.status!==401)throw e;$('#controls').hidden=true;$('#login').hidden=false;return}
   $('#login').hidden=true;$('#controls').hidden=false;$('#owner').textContent=`Signed in as ${d.owner} · ${d.models.length}/5 models. `+(d.locked?'Roster locked.':'The first successful round locks the roster.');
-  roster=d;$('#models').replaceChildren(...d.models.map(modelRow));modelForm();
+  roster=d;$('#models').replaceChildren(...d.models.map(modelRow));modelForm();await loadLog();
 }
+let older=null;
+async function loadLog(append=false){
+  const form=$('#logFilter');const params=new URLSearchParams({ref:form.elements.ref.value.trim(),errors:form.elements.errors.checked});
+  if(append && older)params.set('before',older);
+  const d=await api('/ui/activity?'+params);const list=$('#logRows');if(!append)list.replaceChildren();
+  for(const e of d.entries){const li=node('li',`${e.at} · ${e.source} · ${e.event} · ${e.detail}${e.ref?' · '+e.ref:''}`);if(e.error)li.className='error';list.append(li)}
+  if(!list.children.length)list.append(node('li','No matching events.'));
+  older=d.older;$('#olderLog').hidden=!older;
+}
+$('#logFilter').onsubmit=action(()=>loadLog());$('#olderLog').onclick=action(()=>loadLog(true));
 $('#login').onsubmit=action(async e=>{const f=e.target;const body=Object.fromEntries(new FormData(f));f.reset();await api('/ui/login','POST',body);await admin()});
 $('#cancelEdit').onclick=()=>modelForm();
 $('#clearKey').onchange=e=>{const key=$('#modelForm').elements.key;key.disabled=e.target.checked;if(key.disabled)key.value=''};
@@ -53,8 +63,23 @@ $('#modelForm').onsubmit=action(async e=>{
 });
 $('#logout').onclick=action(async()=>{await api('/ui/logout','POST');await admin()});
 $('#publish').onclick=action(async()=>{const d=await api('/ui/publish','POST');msg(`Snapshot ${d.publication} published.`)});
+async function liveRound(prompt){
+  const r=await fetch('/ui/rounds/stream',{method:'POST',headers:{'Content-Type':'application/json','X-Arena-UI':'1'},body:JSON.stringify({prompt})});
+  if(!r.ok)throw new Error((await r.json()).detail||'Could not start comparison.');
+  const reader=r.body.getReader(),decoder=new TextDecoder();let pending='';
+  try{while(true){const {done,value}=await reader.read();if(done)break;pending+=decoder.decode(value,{stream:true});
+    let split;while((split=pending.indexOf('\n'))>=0){const e=JSON.parse(pending.slice(0,split));pending=pending.slice(split+1);
+      if(e.type==='error')throw new Error(e.detail);if(e.type==='result')return e.round;
+      const states=Object.entries(e.states),finished=states.filter(([,s])=>s==='answered'||s==='failed').length;
+      $('#meter').max=states.length;$('#meter').value=finished;
+      $('#progressLabel').textContent=`${finished}/${states.length} finished · `+states.map(([k,s])=>`Model ${k}: ${s}`).join(' · ');
+    }
+  }}finally{reader.releaseLock()}
+  throw new Error('Connection closed before the comparison finished.');
+}
 $('#promptForm').onsubmit=action(async()=>{
-  const out=$('#answers');out.replaceChildren();msg('Waiting for all models…');const d=await api('/ui/rounds','POST',{prompt:$('#prompt').value});msg('Choose your preferred answer.');
+  const out=$('#answers');out.replaceChildren();$('#roundProgress').hidden=false;$('#meter').removeAttribute('value');$('#progressLabel').textContent='Starting comparison…';
+  let d;try{d=await liveRound($('#prompt').value)}catch(e){$('#progressLabel').textContent+=' · Comparison stopped.';$('#meter').value=Number($('#meter').value);throw e}msg('Choose your preferred answer.');
   const headings={},buttons=[];for(const a of d.answers){const card=node('article','');card.className='card';const title=node('h2','Answer '+a.choice);headings[a.choice]=title;const text=node('p',a.text);text.className='reply';const b=node('button','Vote for '+a.choice);buttons.push(b);b.onclick=async()=>{buttons.forEach(x=>x.disabled=true);try{const v=await api(`/ui/rounds/${d.id}/vote`,'POST',{choice:a.choice,vote_token:d.vote_token});for(const [k,name] of Object.entries(v.models))headings[k].textContent=`Answer ${k} · ${name}`;msg('Vote recorded for '+v.winner+'.');b.textContent='Your choice ✓'}catch(e){msg(e.message);buttons.forEach(x=>x.disabled=false)}};card.append(title,text,b);out.append(card)}out.scrollIntoView({block:'start'});
 });
 for(const button of document.querySelectorAll('.examples button')){

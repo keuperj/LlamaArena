@@ -8,3 +8,7 @@
 #clearKey { display: inline; width: auto; margin: 0; }
 #keyHint { display: block; margin-bottom: 12px; }
 #models .test-status { display: block; }
+#meter { width: 100%; accent-color: var(--green); }
+#logRows { max-height: 28rem; overflow: auto; overflow-wrap: anywhere; }
+#logRows .error { color: var(--orange); }
+#logFilter input[type=checkbox] { display: inline; width: auto; }

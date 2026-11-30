@@ -20,7 +20,7 @@ import pam
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.docs import get_swagger_ui_html
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -31,6 +31,7 @@ SCHEMA = '''
 CREATE TABLE IF NOT EXISTS models(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, url TEXT NOT NULL, model TEXT NOT NULL, key TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS rounds(id TEXT PRIMARY KEY, secret TEXT NOT NULL, source TEXT NOT NULL CHECK(source IN ('human','agent')), choices TEXT NOT NULL, winner INTEGER REFERENCES models(id), voted_at TEXT);
 CREATE TABLE IF NOT EXISTS publications(id INTEGER PRIMARY KEY, published_at TEXT DEFAULT CURRENT_TIMESTAMP, scores TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT DEFAULT CURRENT_TIMESTAMP, source TEXT, event TEXT, ref TEXT, detail TEXT, error INTEGER);
 '''
 
 @contextmanager
@@ -54,6 +55,9 @@ async def lifespan(app):
         if 'tls_cert' not in {row['name'] for row in c.execute('PRAGMA table_info(models)')}:
             c.execute("ALTER TABLE models ADD COLUMN tls_cert TEXT NOT NULL DEFAULT ''")
     app.state.busy = 0
+    app.state.retry_tokens = int(os.environ.get('LLAMAARENA_RETRY_TOKENS','2048'))
+    if not 1 <= app.state.retry_tokens <= 4096:
+        raise RuntimeError('LLAMAARENA_RETRY_TOKENS must be between 1 and 4096.')
     app.state.provider_locks = WeakValueDictionary()
     app.state.model_timeout = int(os.environ.get('LLAMAARENA_MODEL_TIMEOUT', '180'))
     if not 1 <= app.state.model_timeout <= 3600:
@@ -64,6 +68,35 @@ async def lifespan(app):
 
 app = FastAPI(title='LlamaArena', lifespan=lifespan, docs_url=None, redoc_url=None)
 app.mount('/static', StaticFiles(directory=STATIC), name='static')
+
+def audit(source,event,detail='',ref='',error=False):
+    with db() as c:
+        cur = c.execute('INSERT INTO activity(source,event,detail,ref,error) VALUES(?,?,?,?,?)',
+                        (source,event,detail,ref,int(error)))
+        c.execute('DELETE FROM activity WHERE id<=?',(cur.lastrowid-10000,))
+
+@app.middleware('http')
+async def request_activity(request, call_next):
+    start = time.monotonic()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        # Log route templates, never raw paths, query strings, headers or bodies.
+        route = getattr(request.scope.get('route'),'path',None)
+        if route and route not in ('/static','/ui/activity'):
+            source = 'agent' if route.startswith('/api/') else 'browser'
+            audit(source, f'{request.method} {route}',f'HTTP {status} · {round((time.monotonic()-start)*1000)} ms',error=status>=400)
+
+@app.get('/ui/activity', include_in_schema=False)
+async def activity(request: Request, before: int=0, errors: bool=False, ref: str=''):
+    protected(request)
+    with db() as c:
+        rows = c.execute('''SELECT * FROM activity WHERE (?=0 OR id<?) AND (?=0 OR error=1)
+                          AND (?='' OR ref=?) ORDER BY id DESC LIMIT 101''',(before,before,errors,ref,ref)).fetchall()
+    return JSONResponse({'entries':[dict(r) for r in rows[:100]],'older':rows[99]['id'] if len(rows)>100 else None},headers={'Cache-Control':'no-store'})
 
 @app.exception_handler(RequestValidationError)
 async def invalid(request, exc):
@@ -241,30 +274,58 @@ def status():
     with db() as c:
         return {'models': c.execute('SELECT count(*) FROM models').fetchone()[0], 'capacity': 5}
 
-async def model_answer(m, text, timeout):
+class CompletionError(ValueError):
+    def __init__(self, detail, retry=False):
+        super().__init__(detail)
+        self.retry = retry
+
+def visible_answer(raw):
+    try:
+        choice = json.loads(raw)['choices'][0]
+        message = choice['message']
+        content = message.get('content')
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+        raise CompletionError('malformed JSON or missing chat choice/message') from exc
+    if isinstance(content,list):
+        content = ''.join(p['text'] for p in content if isinstance(p,dict) and
+                          p.get('type') in ('text','output_text') and isinstance(p.get('text'),str))
+    if isinstance(content,str) and content.strip():
+        return content
+    finish = choice.get('finish_reason')
+    if finish not in ('stop','length','content_filter','tool_calls','function_call'):
+        finish = 'unspecified'
+    thinking = any(message.get(k) for k in ('thinking','reasoning','reasoning_content'))
+    detail = f'no visible answer (finish={finish}, reasoning present={bool(thinking)})'
+    raise CompletionError(detail,finish=='length' or (thinking and finish in ('stop','unspecified')))
+
+async def model_answer(m, text, timeout, notify=lambda state: None):
     url = urlsplit(m['url'])
     origin = (url.scheme, url.hostname, url.port or (443 if url.scheme == 'https' else 80))
     lock = app.state.provider_locks.setdefault(origin, asyncio.Lock())
     async with lock, asyncio.timeout(timeout):
+        notify('querying')
         async with httpx.AsyncClient(verify=tls_verify(m['tls_cert']), timeout=timeout, trust_env=False) as client:
-            return await answer(client, m, text)
+            try:
+                return await answer(client, m, text)
+            except CompletionError as exc:
+                if not exc.retry:
+                    raise
+                notify('retrying: '+str(exc))
+                return await answer(client, m, text, max_tokens=app.state.retry_tokens)
 
-async def answer(client, m, text):
+async def answer(client, m, text, **options):
     url = m['url']
     if not url.endswith('/chat/completions'):
         url += '/chat/completions'
     headers = {'Authorization': 'Bearer '+m['key']} if m['key'] else {}
-    async with client.stream('POST', url, headers=headers, json={'model': m['model'], 'messages':[{'role':'user','content':text}], 'stream':False}) as resp:
+    async with client.stream('POST', url, headers=headers, json={'model': m['model'], 'messages':[{'role':'user','content':text}], 'stream':False, **options}) as resp:
         resp.raise_for_status()
         raw = bytearray()
         async for chunk in resp.aiter_bytes():
             raw.extend(chunk)
             if len(raw) > 1024*1024:
-                raise ValueError('oversized response')
-        result = json.loads(raw)['choices'][0]['message']['content']
-        if not isinstance(result,str) or not result.strip():
-            raise ValueError('empty answer')
-        return result
+                raise CompletionError('chat response exceeds 1 MiB')
+        return visible_answer(raw)
 
 @app.post('/ui/models/{mid}/test', include_in_schema=False)
 async def test_model(mid: int, request: Request):
@@ -289,12 +350,16 @@ async def test_model(mid: int, request: Request):
                 raise HTTPException(502, detail) from exc
             cause = cause.__cause__ or cause.__context__
         raise HTTPException(502, 'Could not contact the provider. Check the endpoint, connection and TLS configuration.')
+    except CompletionError as exc:
+        raise HTTPException(502, str(exc)) from exc
     except (ValueError, KeyError, IndexError, TypeError, httpx.InvalidURL):
         raise HTTPException(502, 'Invalid endpoint, key encoding or chat completion response.')
     return {'ok': True, 'elapsed_ms': round((time.monotonic() - started) * 1000)}
 
 def round_error(exc):
     # Never log exception text, provider bodies, prompts, keys or endpoint URLs.
+    if isinstance(exc, CompletionError):
+        return str(exc)
     if isinstance(exc, httpx.HTTPStatusError):
         return f'provider HTTP {exc.response.status_code}'
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
@@ -305,7 +370,7 @@ def round_error(exc):
         return 'invalid or empty chat completion'
     return 'unexpected provider failure'
 
-async def compare(body, source):
+async def compare(body, source, progress=lambda event: None):
     if not body.prompt.strip():
         raise HTTPException(422,'Enter a prompt.')
     with db() as c:
@@ -319,8 +384,28 @@ async def compare(body, source):
     try:
         secrets.SystemRandom().shuffle(models)
         timeout = app.state.model_timeout
+        audit(source,'round started',f'{len(models)} models · {len(body.prompt)} prompt characters',ref)
+        states = {chr(65+i):'queued' for i in range(len(models))}
+        def update(label, state):
+            states[label] = state
+            progress({'type':'progress','states':states.copy()})
+        progress({'type':'progress','states':states.copy()})
+        async def query(label, model):
+            start = time.monotonic()
+            def notify(state):
+                audit(source,'model request',f'{model["name"]}: {state}',ref)
+                update(label, state.split(':')[0])
+            try:
+                result = await model_answer(model,body.prompt,timeout,notify)
+            except Exception as exc:
+                audit(source,'model failed',f'{model["name"]}: {round_error(exc)} · {time.monotonic()-start:.1f}s incl. queue',ref,True)
+                update(label,'failed')
+                raise
+            audit(source,'model answered',f'{model["name"]}: {len(result)} characters · {time.monotonic()-start:.1f}s incl. queue',ref)
+            update(label,'answered')
+            return result
         async with asyncio.timeout(timeout * len(models) + 15):
-            replies = await asyncio.gather(*(model_answer(m,body.prompt,timeout) for m in models), return_exceptions=True)
+            replies = await asyncio.gather(*(query(label,m) for label,m in zip(states,models)), return_exceptions=True)
         failures = []
         for m, reply in zip(models, replies):
             if isinstance(reply, BaseException):
@@ -335,8 +420,10 @@ async def compare(body, source):
         choices = {chr(65+i):m['id'] for i,m in enumerate(models)}
         with db() as c:
             c.execute('INSERT INTO rounds(id,secret,source,choices) VALUES(?,?,?,?)',(rid, digest(token), source, json.dumps(choices)))
+        audit(source,'round ready',f'{len(models)} answers',ref)
         return {'id':rid, 'vote_token':token,'answers':[{'choice':k,'text':v} for k,v in zip(choices,replies)]}
     except TimeoutError:
+        audit(source,'round deadline','Timed out including queue time',ref,True)
         logging.getLogger(__name__).warning('Round %s exceeded its deadline (including provider queue time)',ref)
         raise HTTPException(504,f'Round timed out waiting for providers. No round recorded. Server log reference: {ref}.')
     finally:
@@ -353,6 +440,33 @@ async def agent_round(body: Prompt):
 async def human_round(body: Prompt, request: Request):
     web_only(request)
     return await compare(body,'human')
+
+@app.post('/ui/rounds/stream', include_in_schema=False)
+async def stream_round(body: Prompt, request: Request):
+    web_only(request)
+    async def events():
+        queue = asyncio.Queue()
+        async def run():
+            try:
+                result = await compare(body,'human',queue.put_nowait)
+                queue.put_nowait({'type':'result','round':result})
+            except HTTPException as exc:
+                queue.put_nowait({'type':'error','detail':exc.detail})
+                audit('human','comparison rejected',f'HTTP {exc.status_code}',error=True)
+            except Exception:
+                audit('human','comparison error','Unexpected server error',error=True)
+                queue.put_nowait({'type':'error','detail':'Unexpected comparison error; check the admin activity log.'})
+        task = asyncio.create_task(run())
+        try:
+            while True:
+                event = await queue.get()
+                yield json.dumps(event)+'\n'
+                if event['type'] in ('result','error'):
+                    break
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+    return StreamingResponse(events(),media_type='application/x-ndjson',headers={'Cache-Control':'no-store','X-Accel-Buffering':'no'})
 
 def cast(rid, body, source):
     with db() as c:

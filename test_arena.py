@@ -33,6 +33,10 @@ class Provider(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.end_headers()
+        if body['messages'][0]['content']=='sensitive prompt':
+            choice = ({'message':{'content':None,'reasoning_content':'private thoughts'},'finish_reason':'length'}
+                      if not body.get('max_tokens') else {'message':{'content':[{'type':'text','text':'fixture-final-text-7429'}]}})
+            self.wfile.write(json.dumps({'choices':[choice]}).encode());return
         self.wfile.write(json.dumps({'choices':[{'message':{'content':'Mock answer'}}]}).encode())
 
 
@@ -180,3 +184,34 @@ class ArenaTest(unittest.TestCase):
         response = self.c.post('/ui/rounds', json={'prompt':'single slot'})
         self.assertEqual(response.status_code,201,response.text)
         self.assertEqual(len(response.json()['answers']),2)
+
+    def test_progress_retry_and_activity(self):
+        self.assertEqual(self.c.get('/ui/activity').status_code,401)
+        self.login();self.add(1);self.add(2)
+        r=self.c.post('/ui/rounds/stream',json={'prompt':'sensitive prompt'})
+        events=[json.loads(line) for line in r.text.splitlines()]
+        states=[e['states'] for e in events if e['type']=='progress']
+        self.assertEqual(states[0],{'A':'queued','B':'queued'})
+        self.assertTrue(any('querying' in s.values() for s in states))
+        self.assertTrue(any('retrying' in s.values() for s in states))
+        self.assertEqual(states[-1],{'A':'answered','B':'answered'})
+        result=events[-1]['round'];self.assertEqual([a['text'] for a in result['answers']],['fixture-final-text-7429']*2)
+        self.assertEqual(self.c.post(f"/ui/rounds/{result['id']}/vote",json={'vote_token':result['vote_token'],'choice':'A'}).status_code,200)
+        for hidden in ['Model 1','Model 2','private thoughts']:
+            self.assertNotIn(hidden,r.text)
+        logs=self.c.get('/ui/activity').text
+        for hidden in ['sensitive prompt','private thoughts','fixture-final-text-7429',result['vote_token'],'Bearer private']:
+            self.assertNotIn(hidden,logs)
+        self.assertIn('finish=length',logs);self.assertIn('Model 1',logs);self.assertIn('/vote',logs)
+        with self.assertLogs(arena.__name__,level='WARNING'):
+            failed=self.c.post('/ui/rounds/stream',json={'prompt':'fail'})
+        last=json.loads(failed.text.splitlines()[-1]);self.assertEqual(last['type'],'error')
+        ref=last['detail'].split()[-1].rstrip('.')
+        rows=self.c.get('/ui/activity',params={'errors':True,'ref':ref}).json()['entries']
+        self.assertEqual(len(rows),2);self.assertTrue(all('HTTP 400' in r['detail'] for r in rows))
+
+    def test_incomplete_and_malformed_replies(self):
+        for raw in [b'not JSON',b'{"choices":[]}',b'{"choices":[{"message":{"content":null},"finish_reason":"content_filter"}]}']:
+            with self.assertRaises(arena.CompletionError) as exc:
+                arena.visible_answer(raw)
+            self.assertFalse(exc.exception.retry)
