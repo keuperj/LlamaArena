@@ -16,3 +16,12 @@
 .reply pre, .reply math[display=block] { display: block; max-width: 100%; overflow-x: auto; padding: .5em; }
 .reply pre { white-space: pre; background: var(--bg); border-radius: 8px; }
 .reply math[display=block] { text-align: center; }
+.barplot { list-style: none; padding: 0; margin: 1rem 0; }
+.barplot li { margin: 0 0 1rem; }
+.score-caption { display:flex; justify-content:space-between; flex-wrap:wrap; gap:.4rem; overflow-wrap:anywhere; }
+.score-caption span { color:var(--muted); font-variant-numeric:tabular-nums; }
+.score-track { display:flex; height:14px; background:var(--bg); border-radius:5px; overflow:hidden; }
+.bar-human { background:var(--green); } .bar-agent { background:var(--orange); }
+.publish-layout { display:grid; grid-template-columns:auto minmax(0,1fr); gap:2rem; align-items:start; }
+.publish-layout h3 { margin-top:0; }
+@media(max-width:650px){.publish-layout {grid-template-columns:1fr; gap:1rem}}

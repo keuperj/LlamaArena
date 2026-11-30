@@ -38,7 +38,7 @@ function modelRow(m){
 async function admin(){
   let d;try{d=await api('/ui/admin')}catch(e){if(e.status!==401)throw e;$('#controls').hidden=true;$('#login').hidden=false;return}
   $('#login').hidden=true;$('#controls').hidden=false;$('#owner').textContent=`Signed in as ${d.owner} · ${d.models.length}/5 models. `+(d.locked?'Roster locked.':'The first successful round locks the roster.');
-  roster=d;$('#models').replaceChildren(...d.models.map(modelRow));modelForm();await loadLog();
+  roster=d;$('#models').replaceChildren(...d.models.map(modelRow));modelForm();await Promise.all([loadLog(),loadPreview()]);
 }
 let older=null;
 async function loadLog(append=false){
@@ -62,7 +62,8 @@ $('#modelForm').onsubmit=action(async e=>{
   e.target.reset();await admin();msg(model?'Model settings saved.':'Model added.');
 });
 $('#logout').onclick=action(async()=>{await api('/ui/logout','POST');await admin()});
-$('#publish').onclick=action(async()=>{const d=await api('/ui/publish','POST');msg(`Snapshot ${d.publication} published.`)});
+$('#refreshPreview').onclick=action(loadPreview);
+$('#publish').onclick=action(async()=>{const d=await api('/ui/publish','POST');await loadPreview();msg(`Snapshot ${d.publication} published.`)});
 async function liveRound(prompt){
   const r=await fetch('/ui/rounds/stream',{method:'POST',headers:{'Content-Type':'application/json','X-Arena-UI':'1'},body:JSON.stringify({prompt})});
   if(!r.ok)throw new Error((await r.json()).detail||'Could not start comparison.');
@@ -86,14 +87,29 @@ for(const button of document.querySelectorAll('.examples button')){
   button.onclick=()=>{const prompt=$('#prompt');prompt.value=button.textContent;prompt.focus()};
 }
 
-function renderScores(scores,channel){
-  const labels={name:'Model',human:'Human votes',agent:'Agent votes',total:'Total votes'};
-  const columns=channel==='total'?['name','human','agent','total']:['name',channel];
+function plotScores(target,scores,channel){
   const sorted=[...scores].sort((a,b)=>b[channel]-a[channel] || a.name.localeCompare(b.name));
-  $('#scores thead tr').replaceChildren(...columns.map(k=>node('th',labels[k])));
-  $('#scores tbody').replaceChildren(...sorted.map(score=>{
-    const row=node('tr','');row.append(...columns.map(k=>node('td',score[k])));return row;
+  const max=Math.max(1,...sorted.map(score=>score[channel]));
+  target.replaceChildren(...sorted.map(score=>{
+    const row=node('li',''),caption=node('div',''),track=node('div','');
+    caption.className='score-caption';caption.append(node('strong',score.name),node('span',channel==='total'?
+      `${score.total} total · ${score.human} human · ${score.agent} agent`:`${score[channel]} ${channel} votes`));
+    track.className='score-track';track.setAttribute('aria-hidden','true');
+    for(const key of channel==='total'?['human','agent']:[channel]){
+      const segment=node('span','');segment.className='bar-'+key;segment.style.width=`${100*score[key]/max}%`;track.append(segment);
+    }
+    row.append(caption,track);return row;
   }));
+}
+
+async function loadPreview(){
+  const {scores}=await api('/ui/results-preview');plotScores($('#previewChart'),scores,'total');
+  const count=scores.reduce((n,s)=>n+s.total,0);
+  $('#previewSummary').textContent=count?`${count} collected vote${count===1?'':'s'} as of this refresh.`:'No votes collected yet.';
+}
+
+function renderScores(scores,channel){
+  plotScores($('#scores'),scores,channel);
   const count=scores.reduce((sum,score)=>sum+score[channel],0);
   $('#vote-summary').textContent=`${count} ${channel==='total'?'':channel+' '}vote${count===1?'':'s'} in this snapshot.`;
 }

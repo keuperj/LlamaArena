@@ -24,6 +24,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from render_answers import render_answers
+from arena_tls import private_dir, serve
 
 STATIC = Path(__file__).resolve().parent / 'static'
 OWNER = pwd.getpwuid(os.getuid()).pw_name
@@ -48,9 +49,7 @@ def db():
 @asynccontextmanager
 async def lifespan(app):
     os.umask(0o077)
-    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if DATA.stat().st_uid != os.getuid() or DATA.stat().st_mode & 0o077:
-        raise RuntimeError('LLAMAARENA_DATA must be private to the launching account (mode 0700).')
+    private_dir(DATA)
     with db() as c:
         c.executescript(SCHEMA)
         if 'tls_cert' not in {row['name'] for row in c.execute('PRAGMA table_info(models)')}:
@@ -501,15 +500,24 @@ def human_vote(rid: str, body: Vote, request: Request):
     web_only(request)
     return cast(rid,body,'human')
 
+def collected_scores(c):
+    return [dict(r) for r in c.execute('''SELECT name, count(winner) AS total,
+        count(CASE WHEN source='human' THEN 1 END) AS human,
+        count(CASE WHEN source='agent' THEN 1 END) AS agent
+        FROM models LEFT JOIN rounds ON winner=models.id GROUP BY models.id ORDER BY total DESC,name''')]
+
+@app.get('/ui/results-preview', include_in_schema=False)
+def results_preview(request: Request):
+    protected(request)
+    with db() as c:
+        return JSONResponse({'scores':collected_scores(c)},headers={'Cache-Control':'no-store'})
+
 @app.post('/ui/publish', include_in_schema=False)
 async def publish(request: Request):
     protected(request)
     with db() as c:
         c.execute('BEGIN IMMEDIATE')
-        scores = [dict(r) for r in c.execute('''SELECT name, count(winner) AS total,
-            count(CASE WHEN source='human' THEN 1 END) AS human,
-            count(CASE WHEN source='agent' THEN 1 END) AS agent
-            FROM models LEFT JOIN rounds ON winner=models.id GROUP BY models.id ORDER BY total DESC,name''')]
+        scores = collected_scores(c)
         if not any(s['total'] for s in scores):
             raise HTTPException(409,'Collect a vote before publishing.')
         cur = c.execute('INSERT INTO publications(scores) VALUES(?)',(json.dumps(scores),))
@@ -522,5 +530,4 @@ def results():
         return {'publication':r['id'], 'published_at':r['published_at']+'Z', 'scores':json.loads(r['scores'])} if r else {'publication':None,'published_at':None,'scores':[]}
 
 if __name__ == '__main__':
-    import uvicorn
-    uvicorn.run(app, host='127.0.0.1', port=8000, proxy_headers=False)
+    serve(app, DATA)

@@ -152,7 +152,9 @@ class ArenaTest(unittest.TestCase):
         self.assertEqual(self.c.post(path+'/test').status_code,502)
 
     def test_comparisons_and_publication(self):
+        self.assertEqual(self.c.get('/ui/results-preview').status_code,401)
         self.login()
+        self.assertEqual(self.c.get('/ui/results-preview').json()['scores'],[])
         self.assertEqual(self.c.post('/api/rounds',json={'prompt':'test'}).status_code,409)
         self.add(1); self.add(2)
         with self.assertLogs(arena.__name__,level='WARNING') as logs:
@@ -177,7 +179,13 @@ class ArenaTest(unittest.TestCase):
             self.assertEqual(self.add(4).status_code,409)
             before=self.c.get('/api/results').json()
             self.assertEqual(sum(s['total'] for s in before['scores']),int(source=='human'))
+            preview=self.c.get('/ui/results-preview')
+            self.assertEqual(preview.headers['cache-control'],'no-store')
+            current=preview.json()['scores']
+            self.assertEqual(sum(s['total'] for s in current),1+int(source=='human'))
+            self.assertEqual(self.c.get('/api/results').json(),before)
             self.assertEqual(self.c.post('/ui/publish').status_code,200)
+            self.assertEqual(self.c.get('/api/results').json()['scores'],current)
         scores=self.c.get('/api/results').json()['scores']
         self.assertEqual([sum(s[k] for s in scores) for k in ('agent','human','total')],[1,1,2])
 

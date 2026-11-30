@@ -18,11 +18,21 @@ python3 -m venv .venv
 .venv/bin/python arena.py
 ```
 
-Visit `http://127.0.0.1:8000/admin`. Enter the Linux password of the account running the process. The server derives the username from its real UID; no separate arena admin account is needed. Passwordless, MFA or interactive PAM stacks may require a different deployment; there is no fallback password. Sessions expire after one hour or a restart.
+Visit `https://127.0.0.1:8000/admin`. On first start the launcher uses OpenSSL (1.1.1 or later) to create a self-signed certificate and private key in `$LLAMAARENA_DATA/tls/` (default `~/.local/share/llamaarena/tls/`). It reuses this pair across restarts. Before entering your Linux password, trust the **public** `server.crt` through a trusted channel or supply an already trusted certificate. Never distribute `server.key`. The server derives the admin username from its real UID; sessions expire after one hour or a restart.
+
+To use your own certificate and matching unencrypted PEM key:
+
+```sh
+.venv/bin/python arena.py --host 0.0.0.0 --port 8443 --ssl-certfile /etc/llamaarena/fullchain.pem --ssl-keyfile /etc/llamaarena/privkey.pem
+```
+
+The generated certificate covers localhost, both loopbacks, the machine hostname and the explicit bind address (not a wildcard address). For other public names or addresses, supply a certificate covering the URL clients use. Generated certificates last 365 days: to rotate one, stop the arena, move its `tls` directory aside securely, restart and distribute the new public certificate. An incomplete or invalid pair stops startup instead of falling back to HTTP. This server certificate is separate from each model endpoint’s trusted certificate.
 
 1. Add each model’s display name, provider model ID, endpoint (base URL such as `http://localhost:11434/v1`, or the complete `/chat/completions` URL), and optional bearer key. Use HTTPS for non-local providers.
 2. Finalize your roster **before inviting voters**. The first successful round locks it permanently for this database. A failed or partial comparison cannot be voted on.
 3. Open `/` to compare answers. The winner and identities are revealed after voting. `/results` shows the last admin-published cumulative vote counts, not live totals.
+
+The leaderboard uses horizontal bars with exact counts. All votes stacks human (green) and agent (orange) votes; the channel filters rank by that channel alone. On `/admin`, **Refresh preview** beside **Publish snapshot** reads all collected votes without changing the public results. Publishing includes all votes committed at publication time, including any received since the preview.
 
 On `/admin`, **Test model** sends one short chat request using that model’s saved endpoint, provider ID, and key. It may incur provider charges but never creates a round, locks the roster, or changes results. **Edit settings** updates the existing entry. Before the roster locks, all fields are editable; afterward you can still repair the endpoint (it must serve the same model) and rotate or remove its key. Keys are never displayed. Leave the key blank to keep it, or select **Remove saved key** for a keyless provider. When changing an endpoint that has a saved key, explicitly enter its key again or remove it.
 
@@ -42,8 +52,11 @@ The browser shows live progress for each anonymous answer slot (queued, querying
 
 ```python
 import httpx
+import ssl
+from pathlib import Path
 
-with httpx.Client(base_url='http://127.0.0.1:8000', timeout=930) as client:
+trust = ssl.create_default_context(cafile=str(Path.home()/'.local/share/llamaarena/tls/server.crt'))
+with httpx.Client(base_url='https://127.0.0.1:8000', verify=trust, timeout=930) as client:
     response = client.post('/api/rounds', json={'prompt': 'Explain why the sky is blue.'})
     response.raise_for_status()
     round_ = response.json()
@@ -64,7 +77,7 @@ For Qwen3 provider IDs such as `qwen3.5:9b`, a reasoning-only retry also request
 
 SQLite defaults to `~/.local/share/llamaarena/arena.sqlite3`. Set `LLAMAARENA_DATA` to a dedicated owner-only directory (0700) to run a separate competition. Back up this directory securely: model keys are stored in plaintext inside the protected database. Prompts and answers are forwarded to model providers, not stored by the arena. Round mappings, token hashes, votes, timestamps, and published scores persist across restarts.
 
-Run **one process / one worker** per database. For remote access, terminate HTTPS at a trusted reverse proxy, bind Uvicorn to loopback, and trust forwarded headers only from that proxy. Set request size, participant access, rate limits and provider spending quotas before exposing inference publicly. The built-in four-round concurrency cap is not a per-user quota. Do not proxy or log Linux passwords, tokens or provider credentials in plaintext across untrusted networks.
+Run **one process / one worker** per database. Bind directly with a trusted certificate, or put a trusted reverse proxy in front of the loopback listener and verify the upstream certificate. If you launch Uvicorn yourself rather than using `python arena.py`, configure TLS explicitly; automatic certificate generation belongs to the launcher. Set request size, participant access, rate limits and provider spending quotas before exposing inference publicly. The built-in four-round concurrency cap is not a per-user quota. Do not proxy or log Linux passwords, tokens or provider credentials in plaintext across untrusted networks.
 
 ## Tests and attribution
 
