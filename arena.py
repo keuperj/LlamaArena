@@ -1,0 +1,269 @@
+"""LlamaArena — run as the ordinary Linux account that owns the arena."""
+import asyncio
+import hashlib
+import json
+import os
+import pwd
+import secrets
+import sqlite3
+import time
+from collections import deque
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+import pam
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
+
+STATIC = Path(__file__).resolve().parent / 'static'
+OWNER = pwd.getpwuid(os.getuid()).pw_name
+DATA = Path(os.environ.get('LLAMAARENA_DATA', '~/.local/share/llamaarena')).expanduser()
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS models(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, url TEXT NOT NULL, model TEXT NOT NULL, key TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rounds(id TEXT PRIMARY KEY, secret TEXT NOT NULL, source TEXT NOT NULL CHECK(source IN ('human','agent')), choices TEXT NOT NULL, winner INTEGER REFERENCES models(id), voted_at TEXT);
+CREATE TABLE IF NOT EXISTS publications(id INTEGER PRIMARY KEY, published_at TEXT DEFAULT CURRENT_TIMESTAMP, scores TEXT NOT NULL);
+'''
+
+@contextmanager
+def db():
+    conn = sqlite3.connect(DATA / 'arena.sqlite3')
+    conn.row_factory = sqlite3.Row
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+@asynccontextmanager
+async def lifespan(app):
+    os.umask(0o077)
+    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if DATA.stat().st_uid != os.getuid() or DATA.stat().st_mode & 0o077:
+        raise RuntimeError('LLAMAARENA_DATA must be private to the launching account (mode 0700).')
+    with db() as c:
+        c.executescript(SCHEMA)
+    app.state.busy = 0
+    app.state.sessions = {}
+    app.state.attempts = deque()
+    yield
+
+app = FastAPI(title='LlamaArena', lifespan=lifespan, redoc_url=None)
+app.mount('/static', StaticFiles(directory=STATIC), name='static')
+
+@app.exception_handler(RequestValidationError)
+async def invalid(request, exc):
+    return JSONResponse({'detail': 'Invalid or missing field. Check the API schema.'}, status_code=422)
+
+@app.get('/', include_in_schema=False)
+@app.get('/admin', include_in_schema=False)
+@app.get('/results', include_in_schema=False)
+def page():
+    return FileResponse(STATIC / 'index.html')
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+class Login(Strict):
+    password: str = Field(min_length=1, max_length=1024)
+
+class Model(Strict):
+    name: str = Field(min_length=1, max_length=100)
+    url: str = Field(min_length=1, max_length=2048)
+    model: str = Field(min_length=1, max_length=256)
+    key: str = Field(default='', max_length=4096)
+
+class Prompt(Strict):
+    prompt: str = Field(min_length=1, max_length=12000)
+
+class Vote(Strict):
+    choice: str
+    vote_token: str = Field(max_length=128)
+
+def web_only(r):
+    if r.headers.get('x-arena-ui') != '1' or r.headers.get('sec-fetch-site') == 'cross-site':
+        raise HTTPException(403, 'Use the arena website.')
+
+def protected(r):
+    web_only(r)
+    if app.state.sessions.get(r.cookies.get('arena_session'), 0) <= time.monotonic():
+        raise HTTPException(401, 'Sign in with the launching Linux account.')
+
+@app.post('/ui/login', include_in_schema=False)
+async def login(body: Login, request: Request, response: Response):
+    web_only(request)
+    local = request.url.hostname in {'127.0.0.1', 'localhost', '::1'} and request.client.host in {'127.0.0.1', '::1'}
+    if not local and request.url.scheme != 'https':
+        raise HTTPException(403, 'Admin login requires HTTPS or loopback.')
+    now = time.monotonic()
+    attempts = app.state.attempts
+    while attempts and attempts[0] < now - 60:
+        attempts.popleft()
+    if len(attempts) >= 5:
+        raise HTTPException(429, 'Too many attempts. Try again in one minute.')
+    attempts.append(now)
+    if '\0' in body.password or not await asyncio.to_thread(pam.pam().authenticate, OWNER, body.password, service='login', resetcreds=False):
+        raise HTTPException(401, 'Linux login failed.')
+    sessions = app.state.sessions
+    for old in list(sessions):
+        if sessions[old] <= now:
+            del sessions[old]
+    token = secrets.token_urlsafe(32)
+    sessions[token] = now + 3600
+    response.set_cookie('arena_session', token, max_age=3600, httponly=True, secure=request.url.scheme == 'https', samesite='strict', path='/ui')
+    return {'owner': OWNER}
+
+@app.post('/ui/logout', include_in_schema=False)
+async def logout(request: Request, response: Response):
+    web_only(request)
+    app.state.sessions.pop(request.cookies.get('arena_session'), None)
+    response.delete_cookie('arena_session', path='/ui')
+    return {'ok': True}
+
+@app.get('/ui/admin', include_in_schema=False)
+async def dashboard(request: Request):
+    protected(request)
+    with db() as c:
+        return {'owner': OWNER, 'models': [dict(m) for m in c.execute('SELECT id,name,model,url FROM models')], 'locked': bool(c.execute('SELECT 1 FROM rounds LIMIT 1').fetchone())}
+
+def editable(c):
+    c.execute('BEGIN IMMEDIATE')
+    if app.state.busy or c.execute('SELECT 1 FROM rounds LIMIT 1').fetchone():
+        raise HTTPException(409, 'Roster is locked for comparison.')
+
+@app.post('/ui/models', status_code=201, include_in_schema=False)
+async def add(body: Model, request: Request):
+    protected(request)
+    u = urlsplit(body.url)
+    if u.scheme not in {'http','https'} or not u.hostname or u.username is not None or u.query or u.fragment or not body.model.strip() or not body.name.strip():
+        raise HTTPException(422, 'Enter a model name, model ID and HTTP(S) base URL without credentials or query parameters.')
+    with db() as c:
+        editable(c)
+        if c.execute('SELECT count(*) FROM models').fetchone()[0] >= 5:
+            raise HTTPException(409, 'Maximum five models.')
+        try:
+            c.execute('INSERT INTO models(name,url,model,key) VALUES(?,?,?,?)',(body.name.strip(),body.url.rstrip('/'),body.model.strip(),body.key))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, 'Model name already in use.')
+    return {'ok': True}
+
+@app.delete('/ui/models/{mid}', include_in_schema=False)
+async def remove(mid: int, request: Request):
+    protected(request)
+    with db() as c:
+        editable(c)
+        c.execute('DELETE FROM models WHERE id=?',(mid,))
+    return {'ok': True}
+
+@app.get('/api/status')
+def status():
+    with db() as c:
+        return {'models': c.execute('SELECT count(*) FROM models').fetchone()[0], 'capacity': 5}
+
+async def answer(client, m, text):
+    url = m['url']
+    if not url.endswith('/chat/completions'):
+        url += '/chat/completions'
+    headers = {'Authorization': 'Bearer '+m['key']} if m['key'] else {}
+    async with client.stream('POST', url, headers=headers, json={'model': m['model'], 'messages':[{'role':'user','content':text}], 'stream':False}) as resp:
+        resp.raise_for_status()
+        raw = bytearray()
+        async for chunk in resp.aiter_bytes():
+            raw.extend(chunk)
+            if len(raw) > 1024*1024:
+                raise ValueError('oversized response')
+        result = json.loads(raw)['choices'][0]['message']['content']
+        if not isinstance(result,str) or not result.strip():
+            raise ValueError('empty answer')
+        return result
+
+async def compare(body, source):
+    if not body.prompt.strip():
+        raise HTTPException(422,'Enter a prompt.')
+    with db() as c:
+        models = list(c.execute('SELECT * FROM models'))
+    if len(models) < 2:
+        raise HTTPException(409,'The arena needs at least two configured models.')
+    if app.state.busy >= 4:
+        raise HTTPException(429,'Arena is busy. Try again shortly.')
+    app.state.busy += 1
+    try:
+        secrets.SystemRandom().shuffle(models)
+        async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
+            async with asyncio.timeout(75):
+                replies = await asyncio.gather(*(answer(client,m,body.prompt) for m in models), return_exceptions=True)
+        if any(isinstance(reply, BaseException) for reply in replies):
+            raise HTTPException(502,'A model could not answer. No round was recorded.')
+        rid, token = secrets.token_urlsafe(18), secrets.token_urlsafe(32)
+        choices = {chr(65+i):m['id'] for i,m in enumerate(models)}
+        with db() as c:
+            c.execute('INSERT INTO rounds(id,secret,source,choices) VALUES(?,?,?,?)',(rid, digest(token), source, json.dumps(choices)))
+        return {'id':rid, 'vote_token':token,'answers':[{'choice':k,'text':v} for k,v in zip(choices,replies)]}
+    except TimeoutError:
+        raise HTTPException(504,'Round timed out. No vote recorded.')
+    finally:
+        app.state.busy -= 1
+
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+@app.post('/api/rounds', status_code=201)
+async def agent_round(body: Prompt):
+    return await compare(body,'agent')
+
+@app.post('/ui/rounds', status_code=201, include_in_schema=False)
+async def human_round(body: Prompt, request: Request):
+    web_only(request)
+    return await compare(body,'human')
+
+def cast(rid, body, source):
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        r = c.execute('SELECT * FROM rounds WHERE id=?',(rid,)).fetchone()
+        if not r or r['source'] != source or not secrets.compare_digest(r['secret'],digest(body.vote_token)):
+            raise HTTPException(403,'Invalid round or token.')
+        if r['winner'] is not None:
+            raise HTTPException(409,'This round already has a vote.')
+        choices = json.loads(r['choices'])
+        if body.choice not in choices:
+            raise HTTPException(422,'Unknown choice.')
+        c.execute('UPDATE rounds SET winner=?, voted_at=CURRENT_TIMESTAMP WHERE id=?',(choices[body.choice],rid))
+        names = dict(c.execute('SELECT id,name FROM models'))
+        return {'source':source,'winner':names[choices[body.choice]],'models':{k:names[v] for k,v in choices.items()}}
+
+@app.post('/api/rounds/{rid}/vote')
+def agent_vote(rid: str, body: Vote):
+    return cast(rid,body,'agent')
+
+@app.post('/ui/rounds/{rid}/vote', include_in_schema=False)
+def human_vote(rid: str, body: Vote, request: Request):
+    web_only(request)
+    return cast(rid,body,'human')
+
+@app.post('/ui/publish', include_in_schema=False)
+async def publish(request: Request):
+    protected(request)
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        scores = [dict(r) for r in c.execute('''SELECT name, count(winner) AS total,
+            count(CASE WHEN source='human' THEN 1 END) AS human,
+            count(CASE WHEN source='agent' THEN 1 END) AS agent
+            FROM models LEFT JOIN rounds ON winner=models.id GROUP BY models.id ORDER BY total DESC,name''')]
+        if not any(s['total'] for s in scores):
+            raise HTTPException(409,'Collect a vote before publishing.')
+        cur = c.execute('INSERT INTO publications(scores) VALUES(?)',(json.dumps(scores),))
+        return {'publication':cur.lastrowid}
+
+@app.get('/api/results')
+def results():
+    with db() as c:
+        r = c.execute('SELECT * FROM publications ORDER BY id DESC LIMIT 1').fetchone()
+        return {'publication':r['id'], 'published_at':r['published_at']+'Z', 'scores':json.loads(r['scores'])} if r else {'publication':None,'published_at':None,'scores':[]}
+
+if __name__ == '__main__':
+    import uvicorn
+    uvicorn.run(app, host='127.0.0.1', port=8000, proxy_headers=False)

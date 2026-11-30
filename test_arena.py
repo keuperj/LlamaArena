@@ -1,0 +1,86 @@
+import json
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+import arena
+
+
+class Provider(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if (self.path != '/v1/chat/completions' or self.headers.get('Authorization') != 'Bearer private'
+                or body['messages'][0]['content'] == 'fail'):
+            self.send_error(400)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({'choices':[{'message':{'content':'Mock answer'}}]}).encode())
+
+
+class ArenaTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        data = patch.object(arena, 'DATA', Path(tmp.name))
+        data.start()
+        self.addCleanup(data.stop)
+        self.c = TestClient(arena.app, base_url='https://testserver')
+        self.enterContext(self.c)
+        self.c.headers['X-Arena-UI'] = '1'
+        self.provider = ThreadingHTTPServer(('127.0.0.1', 0), Provider)
+        threading.Thread(target=self.provider.serve_forever, daemon=True).start()
+        self.addCleanup(self.provider.server_close)
+        self.addCleanup(self.provider.shutdown)
+
+    def login(self):
+        with patch('arena.pam.pam') as factory:
+            factory.return_value.authenticate.return_value = True
+            self.assertEqual(self.c.post('/ui/login',json={'password':'test'}).status_code,200)
+            factory.return_value.authenticate.assert_called_once_with(arena.OWNER,'test',service='login',resetcreds=False)
+
+    def add(self,i):
+        return self.c.post('/ui/models',json={'model':str(i),'name':f'Model {i}','url':f'http://127.0.0.1:{self.provider.server_port}/v1','key':'private'})
+
+    def test_auth_and_capacity(self):
+        self.assertEqual(self.add(1).status_code,401)
+        with patch('arena.pam.pam') as factory:
+            factory.return_value.authenticate.return_value=False
+            self.assertEqual(self.c.post('/ui/login',json={'password':'wrong'}).status_code,401)
+        self.login()
+        for i in range(5):
+            self.assertEqual(self.add(i).status_code,201)
+        self.assertEqual(self.add(5).status_code,409)
+        self.assertNotIn('private',self.c.get('/ui/admin').text)
+        self.c.post('/ui/logout')
+        self.assertEqual(self.c.post('/ui/publish').status_code,401)
+
+    def test_comparisons_and_publication(self):
+        self.login()
+        self.assertEqual(self.c.post('/api/rounds',json={'prompt':'test'}).status_code,409)
+        self.add(1); self.add(2)
+        self.assertEqual(self.c.post('/api/rounds',json={'prompt':'fail'}).status_code,502)
+        self.assertEqual(self.add(3).status_code,201)
+        for channel,source,other in [('api','agent','ui'),('ui','human','api')]:
+            r=self.c.post(f'/{channel}/rounds',json={'prompt':'test'})
+            self.assertEqual(r.status_code,201,r.text)
+            d=r.json(); self.assertEqual(len(d['answers']),3)
+            self.assertEqual(set(d['answers'][0]),{'choice','text'})
+            path=f"/rounds/{d['id']}/vote"; vote={'choice':'A','vote_token':d['vote_token']}
+            self.assertEqual(self.c.post('/'+other+path,json=vote).status_code,403)
+            self.assertEqual(self.c.post('/'+channel+path,json={**vote,'choice':'Z'}).status_code,422)
+            self.assertEqual(self.c.post('/'+channel+path,json=vote).json()['source'],source)
+            self.assertEqual(self.c.post('/'+channel+path,json=vote).status_code,409)
+            self.assertEqual(self.add(4).status_code,409)
+            before=self.c.get('/api/results').json()
+            self.assertEqual(sum(s['total'] for s in before['scores']),int(source=='human'))
+            self.assertEqual(self.c.post('/ui/publish').status_code,200)
+        scores=self.c.get('/api/results').json()['scores']
+        self.assertEqual([sum(s[k] for s in scores) for k in ('agent','human','total')],[1,1,2])
