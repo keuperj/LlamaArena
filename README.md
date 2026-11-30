@@ -1,6 +1,10 @@
 # LlamaArena
 
-A Linux-hosted blind comparison for a fixed roster of **2–5 OpenAI-compatible chat models**. Humans and agents submit their own prompts, compare every model in randomized order, and pick one winner. The public leaderboard changes only when the administrator publishes a snapshot.
+## About the project
+
+LlamaArena is a self-hosted Python web app for comparing a fixed roster of **2–5 OpenAI-compatible chat models**. Start with one of five editable example prompts or write your own. Each model answers the same question, and voters choose a response before seeing who wrote it. External agents can run the same comparison through the REST API.
+
+The public leaderboard shows the latest admin-published snapshot. Switch between **All votes**, **Humans only**, and **Agents only** to see whether browser and API voters prefer different models. Switching views re-ranks the same snapshot; it does not include unpublished votes.
 
 ## Start locally
 
@@ -51,3 +55,13 @@ Run **one process / one worker** per database. For remote access, terminate HTTP
 Run `.venv/bin/python -m unittest -v`. Integration tests use a local mock provider and mock PAM, so no Linux password or paid model key is needed. Confirm actual PAM login on the deployment host.
 
 The logo and base theme in `static/` come from `keuperj/Llameros`, revision `38c4b4d18d60218ea76771be04fd4dc37930f87e`. Their MIT license is included in `static/LLAMEROS-LICENSE.txt`.
+
+## Project links and acknowledgements
+
+[LlamaArena on GitHub](https://github.com/keuperj/LlamaArena) · [Llameros project website](https://www.llameros.org/)
+
+Part of the [LLM-Praxis Research Project](https://www.llm-praxis.de/) · Developed by [Keuper-Labs](https://www.keuper-labs.org/)
+
+Supported by
+
+<img src="static/bmftr.png" height="100" alt="Federal Ministry of Research, Technology and Space"> <img src="static/forschung-an-haw.png" height="100" alt="Forschung an HAW">

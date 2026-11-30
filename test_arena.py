@@ -46,6 +46,14 @@ class ArenaTest(unittest.TestCase):
             self.assertEqual(self.c.post('/ui/login',json={'password':'test'}).status_code,200)
             factory.return_value.authenticate.assert_called_once_with(arena.OWNER,'test',service='login',resetcreds=False)
 
+    def test_project_credits_on_every_page(self):
+        footer = (arena.STATIC / 'footer.html').read_text().strip()
+        for path in ['/', '/admin', '/results', '/docs']:
+            with self.subTest(path=path):
+                self.assertIn(footer, self.c.get(path).text)
+        for asset in ['bmftr.png', 'forschung-an-haw.png']:
+            self.assertEqual(self.c.get('/static/' + asset).headers['content-type'], 'image/png')
+
     def add(self,i):
         return self.c.post('/ui/models',json={'model':str(i),'name':f'Model {i}','url':f'http://127.0.0.1:{self.provider.server_port}/v1','key':'private'})
 

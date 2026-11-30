@@ -1,0 +1,5 @@
+.project-footer { max-width: 1240px; margin: auto; padding: 20px 32px; border-top: 1px solid #303e35; background: #101513; color: #a1b2a6; font: 14px/1.6 system-ui,sans-serif; }
+.project-footer p { margin: 0 0 6px; }
+.project-footer a { color: #bcf48c; }
+.supporters { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 14px; }
+.supporters img { width: auto; height: 76px; max-width: 100%; object-fit: contain; background: white; }

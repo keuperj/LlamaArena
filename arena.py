@@ -16,7 +16,8 @@ import httpx
 import pam
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -52,18 +53,29 @@ async def lifespan(app):
     app.state.attempts = deque()
     yield
 
-app = FastAPI(title='LlamaArena', lifespan=lifespan, redoc_url=None)
+app = FastAPI(title='LlamaArena', lifespan=lifespan, docs_url=None, redoc_url=None)
 app.mount('/static', StaticFiles(directory=STATIC), name='static')
 
 @app.exception_handler(RequestValidationError)
 async def invalid(request, exc):
     return JSONResponse({'detail': 'Invalid or missing field. Check the API schema.'}, status_code=422)
 
+def with_footer(html):
+    footer = (STATIC / 'footer.html').read_text(encoding='utf-8')
+    html = html.replace('</head>', '<link rel="stylesheet" href="/static/footer.css"></head>')
+    return HTMLResponse(html.replace('</body>', footer + '</body>'))
+
+@app.get('/docs', include_in_schema=False)
+def api_docs():
+    swagger = get_swagger_ui_html(openapi_url=app.openapi_url, title='LlamaArena · Agent API',
+                                  swagger_favicon_url='/static/logo.svg')
+    return with_footer(swagger.body.decode())
+
 @app.get('/', include_in_schema=False)
 @app.get('/admin', include_in_schema=False)
 @app.get('/results', include_in_schema=False)
 def page():
-    return FileResponse(STATIC / 'index.html')
+    return with_footer((STATIC / 'index.html').read_text(encoding='utf-8'))
 
 class Strict(BaseModel):
     model_config = ConfigDict(extra='forbid')
