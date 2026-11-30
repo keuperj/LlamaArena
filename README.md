@@ -22,6 +22,8 @@ Visit `http://127.0.0.1:8000/admin`. Enter the Linux password of the account run
 2. Finalize your roster **before inviting voters**. The first successful round locks it permanently for this database. A failed or partial comparison cannot be voted on.
 3. Open `/` to compare answers. The winner and identities are revealed after voting. `/results` shows the last admin-published cumulative vote counts, not live totals.
 
+On `/admin`, **Test model** sends one short chat request using that model’s saved endpoint, provider ID, and key. It may incur provider charges but never creates a round, locks the roster, or changes results. **Edit settings** updates the existing entry. Before the roster locks, all fields are editable; afterward you can still repair the endpoint (it must serve the same model) and rotate or remove its key. Keys are never displayed. Leave the key blank to keep it, or select **Remove saved key** for a keyless provider. When changing an endpoint that has a saved key, explicitly enter its key again or remove it.
+
 ## Agent REST API
 
 Interactive schema: `/docs`; machine-readable schema: `/openapi.json`. No credentials needed to create a round. Each returned token authorizes exactly one ballot for that round. Keep it private.

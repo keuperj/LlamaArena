@@ -7,13 +7,50 @@ async function api(path,method='GET',body){
   const data=await r.json(); if(!r.ok) throw Object.assign(new Error(data.detail||'Request failed'),{status:r.status}); return data;
 }
 function action(fn){return async event=>{event.preventDefault();const btn=event.submitter||event.currentTarget;btn.disabled=true;msg('');try{await fn(event)}catch(e){msg(e.message)}finally{btn.disabled=false}}}
+let roster, editing=null;
+function modelForm(model=null){
+  editing=model;
+  const f=$('#modelForm');f.reset();
+  for(const k of ['name','url','model']) f.elements[k].value=model?model[k]:'';
+  f.elements.name.readOnly=f.elements.model.readOnly=Boolean(model && roster.locked);
+  f.elements.key.disabled=false;
+  $('#modelHeading').textContent=model?'Edit '+model.name:'Add a model';
+  $('#saveModel').textContent=model?'Save changes':'Add model';
+  $('#cancelEdit').hidden=$('#keyHint').hidden=$('#clearKeyLabel').hidden=!model;
+  f.hidden=!model && (roster.locked || roster.models.length>=5);
+  if(model) (roster.locked?f.elements.url:f.elements.name).focus();
+}
+function modelRow(m){
+  const path='/ui/models/'+m.id, li=node('li',`${m.name} · ${m.model}`);
+  const status=node('small','');status.className='test-status';status.setAttribute('role','status');
+  function button(label,handler){
+    const b=node('button',label);b.type='button';b.className='secondary';b.onclick=action(handler);li.append(b);
+  }
+  button('Test model',async()=>{
+    status.textContent='Testing saved settings…';
+    try{const r=await api(path+'/test','POST');status.textContent=`Test passed · ${r.elapsed_ms} ms`}
+    catch(e){status.textContent='Test failed: '+e.message}
+  });
+  button('Edit settings',()=>modelForm(m));
+  if(!roster.locked)button('Remove',async()=>{await api(path,'DELETE');await admin()});
+  li.append(status);return li;
+}
 async function admin(){
   let d;try{d=await api('/ui/admin')}catch(e){if(e.status!==401)throw e;$('#controls').hidden=true;$('#login').hidden=false;return}
   $('#login').hidden=true;$('#controls').hidden=false;$('#owner').textContent=`Signed in as ${d.owner} · ${d.models.length}/5 models. `+(d.locked?'Roster locked.':'The first successful round locks the roster.');
-  $('#models').replaceChildren();for(const m of d.models){const li=node('li',`${m.name} · ${m.model}`);if(!d.locked){const b=node('button','Remove');b.className='secondary';b.onclick=action(async()=>{await api('/ui/models/'+m.id,'DELETE');await admin()});li.append(b)}$('#models').append(li)}$('#modelForm').hidden=d.locked||d.models.length>=5;
+  roster=d;$('#models').replaceChildren(...d.models.map(modelRow));modelForm();
 }
 $('#login').onsubmit=action(async e=>{const f=e.target;const body=Object.fromEntries(new FormData(f));f.reset();await api('/ui/login','POST',body);await admin()});
-$('#modelForm').onsubmit=action(async e=>{await api('/ui/models','POST',Object.fromEntries(new FormData(e.target)));e.target.reset();await admin()});
+$('#cancelEdit').onclick=()=>modelForm();
+$('#clearKey').onchange=e=>{const key=$('#modelForm').elements.key;key.disabled=e.target.checked;if(key.disabled)key.value=''};
+$('#modelForm').onsubmit=action(async e=>{
+  const body=Object.fromEntries(new FormData(e.target)), model=editing;
+  if(model){
+    if($('#clearKey').checked)body.key='';else if(!body.key)delete body.key;
+    await api('/ui/models/'+model.id,'PUT',body);
+  }else await api('/ui/models','POST',body);
+  e.target.reset();await admin();msg(model?'Model settings saved.':'Model added.');
+});
 $('#logout').onclick=action(async()=>{await api('/ui/logout','POST');await admin()});
 $('#publish').onclick=action(async()=>{const d=await api('/ui/publish','POST');msg(`Snapshot ${d.publication} published.`)});
 $('#promptForm').onsubmit=action(async()=>{

@@ -5,3 +5,6 @@
 .examples button:hover { border-color: var(--green); }
 #channels label { display: inline-flex; align-items: center; gap: 6px; margin: 2px 12px 2px 0; color: var(--text); cursor: pointer; }
 #channels input { width: auto; margin: 0; accent-color: var(--green); }
+#clearKey { display: inline; width: auto; margin: 0; }
+#keyHint { display: block; margin-bottom: 12px; }
+#models .test-status { display: block; }

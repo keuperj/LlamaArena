@@ -89,6 +89,10 @@ class Model(Strict):
     model: str = Field(min_length=1, max_length=256)
     key: str = Field(default='', max_length=4096)
 
+class ModelEdit(Model):
+    # Missing/null keeps the secret; an explicit empty string clears it.
+    key: str | None = Field(default=None, max_length=4096)
+
 class Prompt(Strict):
     prompt: str = Field(min_length=1, max_length=12000)
 
@@ -147,18 +151,52 @@ def editable(c):
     if app.state.busy or c.execute('SELECT 1 FROM rounds LIMIT 1').fetchone():
         raise HTTPException(409, 'Roster is locked for comparison.')
 
+def model_settings(body):
+    try:
+        u = urlsplit(body.url)
+        valid = u.hostname and (u.port is None or u.port > 0)
+    except ValueError:
+        valid = False
+    if not valid or u.scheme not in {'http','https'} or u.username is not None or u.query or u.fragment or not body.model.strip() or not body.name.strip():
+        raise HTTPException(422, 'Enter a model name, model ID and HTTP(S) base URL without credentials or query parameters.')
+    return body.name.strip(), body.url.rstrip('/'), body.model.strip()
+
 @app.post('/ui/models', status_code=201, include_in_schema=False)
 async def add(body: Model, request: Request):
     protected(request)
-    u = urlsplit(body.url)
-    if u.scheme not in {'http','https'} or not u.hostname or u.username is not None or u.query or u.fragment or not body.model.strip() or not body.name.strip():
-        raise HTTPException(422, 'Enter a model name, model ID and HTTP(S) base URL without credentials or query parameters.')
+    settings = model_settings(body)
     with db() as c:
         editable(c)
         if c.execute('SELECT count(*) FROM models').fetchone()[0] >= 5:
             raise HTTPException(409, 'Maximum five models.')
         try:
-            c.execute('INSERT INTO models(name,url,model,key) VALUES(?,?,?,?)',(body.name.strip(),body.url.rstrip('/'),body.model.strip(),body.key))
+            c.execute('INSERT INTO models(name,url,model,key) VALUES(?,?,?,?)',(*settings, body.key))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, 'Model name already in use.')
+    return {'ok': True}
+
+def saved_model(c, mid):
+    row = c.execute('SELECT * FROM models WHERE id=?', (mid,)).fetchone()
+    if row is None:
+        raise HTTPException(404, 'Model not found.')
+    return row
+
+@app.put('/ui/models/{mid}', include_in_schema=False)
+async def edit_model(mid: int, body: ModelEdit, request: Request):
+    protected(request)
+    name, url, model = model_settings(body)
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        old = saved_model(c, mid)
+        if app.state.busy:
+            raise HTTPException(409, 'A comparison is running. Try again after it finishes.')
+        if (name, model) != (old['name'], old['model']) and c.execute('SELECT 1 FROM rounds LIMIT 1').fetchone():
+            raise HTTPException(409, 'The roster is locked. Only the endpoint and API key can change.')
+        if url != old['url'] and old['key'] and body.key is None:
+            raise HTTPException(422, 'For a changed endpoint, enter its API key or select Remove saved key.')
+        try:
+            c.execute('UPDATE models SET name=?,url=?,model=?,key=COALESCE(?,key) WHERE id=?',
+                      (name, url, model, body.key, mid))
         except sqlite3.IntegrityError:
             raise HTTPException(409, 'Model name already in use.')
     return {'ok': True}
@@ -192,6 +230,25 @@ async def answer(client, m, text):
         if not isinstance(result,str) or not result.strip():
             raise ValueError('empty answer')
         return result
+
+@app.post('/ui/models/{mid}/test', include_in_schema=False)
+async def test_model(mid: int, request: Request):
+    protected(request)
+    with db() as c:
+        model = saved_model(c, mid)
+    started = time.monotonic()
+    try:
+        async with asyncio.timeout(30), httpx.AsyncClient(timeout=30, trust_env=False) as client:
+            await answer(client, model, 'Reply with just the word OK.')
+    except (TimeoutError, httpx.TimeoutException):
+        raise HTTPException(504, 'Model test timed out.')
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(502, f'Provider returned HTTP {exc.response.status_code}. Check the endpoint, model ID and key.')
+    except httpx.RequestError:
+        raise HTTPException(502, 'Could not contact the provider. Check the endpoint and connection.')
+    except (ValueError, KeyError, IndexError, TypeError, httpx.InvalidURL):
+        raise HTTPException(502, 'Invalid endpoint, key encoding or chat completion response.')
+    return {'ok': True, 'elapsed_ms': round((time.monotonic() - started) * 1000)}
 
 async def compare(body, source):
     if not body.prompt.strip():

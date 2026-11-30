@@ -70,6 +70,34 @@ class ArenaTest(unittest.TestCase):
         self.c.post('/ui/logout')
         self.assertEqual(self.c.post('/ui/publish').status_code,401)
 
+    def test_admin_model_edit_and_probe(self):
+        url=f'http://127.0.0.1:{self.provider.server_port}/v1'
+        fields={'name':'Renamed', 'model':'updated', 'url':url}
+        path='/ui/models/1'
+        self.assertEqual(self.c.put(path,json=fields).status_code,401)
+        self.assertEqual(self.c.post(path+'/test').status_code,401)
+        self.login(); self.add(1)
+        self.assertEqual(self.c.put(path,json=fields).status_code,200)
+        self.assertEqual(self.c.post(path+'/test').status_code,200)  # saved key still works
+        view=self.c.get('/ui/admin').json()
+        self.assertFalse(view['locked'])
+        self.assertEqual(view['models'],[{'id':1,**fields}])
+        self.assertEqual(self.c.post('/ui/models/999/test').status_code,404)
+        self.assertEqual(self.c.put('/ui/models/999',json=fields).status_code,404)
+        self.assertEqual(self.c.put(path,json={**fields,'url':url+'/new'}).status_code,422)
+        self.add(2)
+        self.assertEqual(self.c.put(path,json={**fields,'name':'Model 2'}).status_code,409)
+        self.assertEqual(self.c.post('/api/rounds',json={'prompt':'test'}).status_code,201)
+        self.assertEqual(self.c.put(path,json={**fields,'model':'replacement'}).status_code,409)
+        fields['url'] += '/chat/completions'
+        self.assertEqual(self.c.put(path,json={**fields,'key':''}).status_code,200)
+        self.assertEqual(self.c.post(path+'/test').status_code,502)
+        self.assertEqual(self.c.put(path,json={**fields,'key':'private'}).status_code,200)
+        result=self.c.post(path+'/test').json()
+        self.assertTrue(result['ok']);self.assertGreaterEqual(result['elapsed_ms'],0)
+        with arena.db() as c:
+            self.assertEqual(tuple(c.execute('SELECT count(*),count(winner) FROM rounds').fetchone()),(1,0))
+
     def test_comparisons_and_publication(self):
         self.login()
         self.assertEqual(self.c.post('/api/rounds',json={'prompt':'test'}).status_code,409)
