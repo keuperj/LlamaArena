@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import pwd
 import secrets
@@ -12,6 +13,7 @@ from collections import deque
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 import httpx
 import pam
@@ -52,6 +54,10 @@ async def lifespan(app):
         if 'tls_cert' not in {row['name'] for row in c.execute('PRAGMA table_info(models)')}:
             c.execute("ALTER TABLE models ADD COLUMN tls_cert TEXT NOT NULL DEFAULT ''")
     app.state.busy = 0
+    app.state.provider_locks = WeakValueDictionary()
+    app.state.model_timeout = int(os.environ.get('LLAMAARENA_MODEL_TIMEOUT', '180'))
+    if not 1 <= app.state.model_timeout <= 3600:
+        raise RuntimeError('LLAMAARENA_MODEL_TIMEOUT must be between 1 and 3600 seconds.')
     app.state.sessions = {}
     app.state.attempts = deque()
     yield
@@ -236,8 +242,12 @@ def status():
         return {'models': c.execute('SELECT count(*) FROM models').fetchone()[0], 'capacity': 5}
 
 async def model_answer(m, text, timeout):
-    async with httpx.AsyncClient(verify=tls_verify(m['tls_cert']), timeout=timeout, trust_env=False) as client:
-        return await answer(client, m, text)
+    url = urlsplit(m['url'])
+    origin = (url.scheme, url.hostname, url.port or (443 if url.scheme == 'https' else 80))
+    lock = app.state.provider_locks.setdefault(origin, asyncio.Lock())
+    async with lock, asyncio.timeout(timeout):
+        async with httpx.AsyncClient(verify=tls_verify(m['tls_cert']), timeout=timeout, trust_env=False) as client:
+            return await answer(client, m, text)
 
 async def answer(client, m, text):
     url = m['url']
@@ -283,6 +293,18 @@ async def test_model(mid: int, request: Request):
         raise HTTPException(502, 'Invalid endpoint, key encoding or chat completion response.')
     return {'ok': True, 'elapsed_ms': round((time.monotonic() - started) * 1000)}
 
+def round_error(exc):
+    # Never log exception text, provider bodies, prompts, keys or endpoint URLs.
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f'provider HTTP {exc.response.status_code}'
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return 'model timed out'
+    if isinstance(exc, httpx.RequestError):
+        return 'provider connection failed (' + type(exc).__name__ + ')'
+    if isinstance(exc, (ValueError, TypeError, IndexError, KeyError)):
+        return 'invalid or empty chat completion'
+    return 'unexpected provider failure'
+
 async def compare(body, source):
     if not body.prompt.strip():
         raise HTTPException(422,'Enter a prompt.')
@@ -293,19 +315,30 @@ async def compare(body, source):
     if app.state.busy >= 4:
         raise HTTPException(429,'Arena is busy. Try again shortly.')
     app.state.busy += 1
+    ref = secrets.token_hex(5)
     try:
         secrets.SystemRandom().shuffle(models)
-        async with asyncio.timeout(75):
-            replies = await asyncio.gather(*(model_answer(m,body.prompt,60) for m in models), return_exceptions=True)
-        if any(isinstance(reply, BaseException) for reply in replies):
-            raise HTTPException(502,'A model could not answer. No round was recorded.')
+        timeout = app.state.model_timeout
+        async with asyncio.timeout(timeout * len(models) + 15):
+            replies = await asyncio.gather(*(model_answer(m,body.prompt,timeout) for m in models), return_exceptions=True)
+        failures = []
+        for m, reply in zip(models, replies):
+            if isinstance(reply, BaseException):
+                reason = round_error(reply)
+                logging.getLogger(__name__).warning('Round %s: model %r (id=%d): %s',ref,m['name'],m['id'],reason)
+                failures.append(reason)
+        if failures:
+            reasons = '; '.join(sorted(set(failures)))
+            raise HTTPException(504 if all(r=='model timed out' for r in failures) else 502,
+                                f'No round recorded: {reasons}. Server log reference: {ref}.')
         rid, token = secrets.token_urlsafe(18), secrets.token_urlsafe(32)
         choices = {chr(65+i):m['id'] for i,m in enumerate(models)}
         with db() as c:
             c.execute('INSERT INTO rounds(id,secret,source,choices) VALUES(?,?,?,?)',(rid, digest(token), source, json.dumps(choices)))
         return {'id':rid, 'vote_token':token,'answers':[{'choice':k,'text':v} for k,v in zip(choices,replies)]}
     except TimeoutError:
-        raise HTTPException(504,'Round timed out. No vote recorded.')
+        logging.getLogger(__name__).warning('Round %s exceeded its deadline (including provider queue time)',ref)
+        raise HTTPException(504,f'Round timed out waiting for providers. No round recorded. Server log reference: {ref}.')
     finally:
         app.state.busy -= 1
 

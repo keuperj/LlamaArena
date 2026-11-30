@@ -30,12 +30,14 @@ In **Admin → Edit settings** (or when adding a model), paste the endpoint’s 
 
 ## Agent REST API
 
+**If a test passes but a round fails:** The test asks one model for a one-word reply. A round needs a complete answer from every model. Requests to the same provider origin run one at a time, including across rounds; different origins can run in parallel. Each model gets 180 seconds after it leaves the queue. Set `LLAMAARENA_MODEL_TIMEOUT` (1–3600 seconds) before starting the server to change this. The round deadline, including queue time, is the model count × model timeout + 15 seconds. Set your client and reverse-proxy timeouts accordingly. On failure, match the reference shown in the arena to the server terminal/log for the model name and failure category. No partial round or vote is stored.
+
 Interactive schema: `/docs`; machine-readable schema: `/openapi.json`. No credentials needed to create a round. Each returned token authorizes exactly one ballot for that round. Keep it private.
 
 ```python
 import httpx
 
-with httpx.Client(base_url='http://127.0.0.1:8000', timeout=90) as client:
+with httpx.Client(base_url='http://127.0.0.1:8000', timeout=930) as client:
     response = client.post('/api/rounds', json={'prompt': 'Explain why the sky is blue.'})
     response.raise_for_status()
     round_ = response.json()

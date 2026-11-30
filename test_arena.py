@@ -3,6 +3,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,6 +19,14 @@ class Provider(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if body['messages'][0]['content'] == 'single slot':
+            if not self.server.slot.acquire(blocking=False):
+                self.send_error(503)
+                return
+            try:
+                time.sleep(.1)
+            finally:
+                self.server.slot.release()
         if (self.path != '/v1/chat/completions' or self.headers.get('Authorization') != 'Bearer private'
                 or body['messages'][0]['content'] == 'fail'):
             self.send_error(400)
@@ -137,7 +146,14 @@ class ArenaTest(unittest.TestCase):
         self.login()
         self.assertEqual(self.c.post('/api/rounds',json={'prompt':'test'}).status_code,409)
         self.add(1); self.add(2)
-        self.assertEqual(self.c.post('/api/rounds',json={'prompt':'fail'}).status_code,502)
+        with self.assertLogs(arena.__name__,level='WARNING') as logs:
+            failed = self.c.post('/api/rounds',json={'prompt':'fail'})
+        self.assertEqual(failed.status_code,502)
+        detail = failed.json()['detail']
+        self.assertIn('provider HTTP 400',detail)
+        self.assertNotIn('Model 1',detail)
+        ref = detail.split()[-1].rstrip('.')
+        self.assertTrue(any(ref in line and 'Model 1' in line for line in logs.output))
         self.assertEqual(self.add(3).status_code,201)
         for channel,source,other in [('api','agent','ui'),('ui','human','api')]:
             r=self.c.post(f'/{channel}/rounds',json={'prompt':'test'})
@@ -155,3 +171,12 @@ class ArenaTest(unittest.TestCase):
             self.assertEqual(self.c.post('/ui/publish').status_code,200)
         scores=self.c.get('/api/results').json()['scores']
         self.assertEqual([sum(s[k] for s in scores) for k in ('agent','human','total')],[1,1,2])
+
+    def test_shared_single_slot_provider(self):
+        self.provider.slot = threading.Lock()
+        self.login(); self.add(1); self.add(2)
+        for mid in [1,2]:
+            self.assertEqual(self.c.post(f'/ui/models/{mid}/test').status_code,200)
+        response = self.c.post('/ui/rounds', json={'prompt':'single slot'})
+        self.assertEqual(response.status_code,201,response.text)
+        self.assertEqual(len(response.json()['answers']),2)
