@@ -33,6 +33,7 @@ SCHEMA = '''
 CREATE TABLE IF NOT EXISTS models(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, url TEXT NOT NULL, model TEXT NOT NULL, key TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS rounds(id TEXT PRIMARY KEY, secret TEXT NOT NULL, source TEXT NOT NULL CHECK(source IN ('human','agent')), choices TEXT NOT NULL, winner INTEGER REFERENCES models(id), voted_at TEXT);
 CREATE TABLE IF NOT EXISTS publications(id INTEGER PRIMARY KEY, published_at TEXT DEFAULT CURRENT_TIMESTAMP, scores TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS replays(id INTEGER PRIMARY KEY, round_id TEXT UNIQUE NOT NULL REFERENCES rounds(id), owner TEXT NOT NULL, prompt TEXT NOT NULL, answers TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT DEFAULT CURRENT_TIMESTAMP, source TEXT, event TEXT, ref TEXT, detail TEXT, error INTEGER);
 '''
 
@@ -138,6 +139,9 @@ class ModelEdit(Model):
 
 class Prompt(Strict):
     prompt: str = Field(min_length=1, max_length=12000)
+
+class BrowserPrompt(Prompt):
+    share_replay: bool = Field(default=False, strict=True)
 
 class Vote(Strict):
     choice: str
@@ -269,10 +273,34 @@ async def remove(mid: int, request: Request):
         c.execute('DELETE FROM models WHERE id=?',(mid,))
     return {'ok': True}
 
+def replay_owner(request):
+    return digest(request.cookies.get('arena_replay',''))
+
+def available(c, owner):
+    return c.execute('SELECT count(*) FROM replays WHERE owner != ?', (owner,)).fetchone()[0]
+
 @app.get('/api/status')
-def status():
+def status(request: Request, response: Response):
+    response.headers['Cache-Control'] = 'no-store'
     with db() as c:
-        return {'models': c.execute('SELECT count(*) FROM models').fetchone()[0], 'capacity': 5}
+        return {'models': c.execute('SELECT count(*) FROM models').fetchone()[0], 'capacity': 5,
+                'cached_prompts': available(c,replay_owner(request))}
+
+@app.get('/ui/replay', include_in_schema=False)
+async def replay(request: Request):
+    web_only(request)
+    owner = replay_owner(request)
+    with db() as c:
+        c.execute('BEGIN')
+        count = available(c,owner)
+        if not count:
+            raise HTTPException(404,'No shared prompts from other participants are available yet.')
+        row = c.execute('''SELECT prompt,answers,source FROM replays JOIN rounds ON rounds.id=replays.round_id
+                           WHERE owner != ? ORDER BY replays.id LIMIT 1 OFFSET ?''',(owner,secrets.randbelow(count))).fetchone()
+    answers = json.loads(row['answers'])
+    await render_answers(answers)
+    return JSONResponse({'prompt':row['prompt'],'answers':answers,'source':row['source'],'cached_prompts':count},
+                        headers={'Cache-Control':'no-store'})
 
 class CompletionError(ValueError):
     def __init__(self, detail, retry=False, reasoning_only=False):
@@ -377,7 +405,7 @@ def round_error(exc):
         return 'invalid or empty chat completion'
     return 'unexpected provider failure'
 
-async def compare(body, source, progress=lambda event: None):
+async def compare(body, source, progress=lambda event: None, *, owner=None):
     if not body.prompt.strip():
         raise HTTPException(422,'Enter a prompt.')
     with db() as c:
@@ -425,10 +453,14 @@ async def compare(body, source, progress=lambda event: None):
                                 f'No round recorded: {reasons}. Server log reference: {ref}.')
         rid, token = secrets.token_urlsafe(18), secrets.token_urlsafe(32)
         choices = {chr(65+i):m['id'] for i,m in enumerate(models)}
+        answers = [{'choice':k,'text':v} for k,v in zip(choices,replies)]
         with db() as c:
             c.execute('INSERT INTO rounds(id,secret,source,choices) VALUES(?,?,?,?)',(rid, digest(token), source, json.dumps(choices)))
+            if source == 'agent' or owner is not None:
+                c.execute('INSERT INTO replays(round_id,owner,prompt,answers) VALUES(?,?,?,?)',
+                          (rid,owner or '',body.prompt,json.dumps(answers)))
         audit(source,'round ready',f'{len(models)} answers',ref)
-        return {'id':rid, 'vote_token':token,'answers':[{'choice':k,'text':v} for k,v in zip(choices,replies)]}
+        return {'id':rid, 'vote_token':token,'answers':answers}
     except TimeoutError:
         audit(source,'round deadline','Timed out including queue time',ref,True)
         logging.getLogger(__name__).warning('Round %s exceeded its deadline (including provider queue time)',ref)
@@ -439,23 +471,31 @@ async def compare(body, source, progress=lambda event: None):
 def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
-@app.post('/api/rounds', status_code=201)
+@app.post('/api/rounds', status_code=201, description='Successful agent prompts and answers are always stored for public replay. Do not submit secrets.')
 async def agent_round(body: Prompt):
     return await compare(body,'agent')
 
 @app.post('/ui/rounds', status_code=201, include_in_schema=False)
-async def human_round(body: Prompt, request: Request):
+async def human_round(body: BrowserPrompt, request: Request, response: Response):
     web_only(request)
-    return await compare(body,'human')
+    return await compare(body,'human',owner=shared_owner(body,request,response))
+
+def shared_owner(body, request, response):
+    if not body.share_replay:
+        return None
+    token = request.cookies.get('arena_replay') or secrets.token_urlsafe(32)
+    response.set_cookie('arena_replay',token,max_age=365*86400,httponly=True,
+                        secure=request.url.scheme=='https',samesite='strict')
+    return digest(token)
 
 @app.post('/ui/rounds/stream', include_in_schema=False)
-async def stream_round(body: Prompt, request: Request):
+async def stream_round(body: BrowserPrompt, request: Request):
     web_only(request)
     async def events():
         queue = asyncio.Queue()
         async def run():
             try:
-                result = await compare(body,'human',queue.put_nowait)
+                result = await compare(body,'human',queue.put_nowait,owner=owner)
                 await render_answers(result['answers'])
                 queue.put_nowait({'type':'result','round':result})
             except HTTPException as exc:
@@ -474,7 +514,9 @@ async def stream_round(body: Prompt, request: Request):
         finally:
             task.cancel()
             await asyncio.gather(task,return_exceptions=True)
-    return StreamingResponse(events(),media_type='application/x-ndjson',headers={'Cache-Control':'no-store','X-Accel-Buffering':'no'})
+    response = StreamingResponse(events(),media_type='application/x-ndjson',headers={'Cache-Control':'no-store','X-Accel-Buffering':'no'})
+    owner = shared_owner(body,request,response)
+    return response
 
 def cast(rid, body, source):
     with db() as c:

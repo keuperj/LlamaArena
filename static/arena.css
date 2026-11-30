@@ -6,6 +6,8 @@
 #channels label { display: inline-flex; align-items: center; gap: 6px; margin: 2px 12px 2px 0; color: var(--text); cursor: pointer; }
 #channels input { width: auto; margin: 0; accent-color: var(--green); }
 #clearKey { display: inline; width: auto; margin: 0; }
+.share-replay input { display: inline; width: auto; margin: 0 6px 0 0; accent-color: var(--green); }
+.replay-prompt, #replayContent .reply:not(.formatted) { white-space: pre-wrap; overflow-wrap: anywhere; }
 #keyHint { display: block; margin-bottom: 12px; }
 #models .test-status { display: block; }
 #meter { width: 100%; accent-color: var(--green); }

@@ -65,7 +65,7 @@ $('#logout').onclick=action(async()=>{await api('/ui/logout','POST');await admin
 $('#refreshPreview').onclick=action(loadPreview);
 $('#publish').onclick=action(async()=>{const d=await api('/ui/publish','POST');await loadPreview();msg(`Snapshot ${d.publication} published.`)});
 async function liveRound(prompt){
-  const r=await fetch('/ui/rounds/stream',{method:'POST',headers:{'Content-Type':'application/json','X-Arena-UI':'1'},body:JSON.stringify({prompt})});
+  const r=await fetch('/ui/rounds/stream',{method:'POST',headers:{'Content-Type':'application/json','X-Arena-UI':'1'},body:JSON.stringify({prompt,share_replay:$('#shareReplay').checked})});
   if(!r.ok)throw new Error((await r.json()).detail||'Could not start comparison.');
   const reader=r.body.getReader(),decoder=new TextDecoder();let pending='';
   try{while(true){const {done,value}=await reader.read();if(done)break;pending+=decoder.decode(value,{stream:true});
@@ -124,13 +124,23 @@ async function showResults(){
   $('#channels').onchange=render;render();
 }
 
+function cacheCount(n){$('#cacheCount').textContent=`${n} cached prompt${n===1?'':'s'} available from other participants.`}
+$('#replayButton').onclick=action(async()=>{
+  const out=$('#replayContent');out.replaceChildren();
+  let d;try{d=await api('/ui/replay')}catch(e){if(e.status===404)cacheCount(0);throw e}
+  cacheCount(d.cached_prompts);
+  const prompt=node('p',d.prompt);prompt.className='replay-prompt';
+  out.append(node('h3',`Shared ${d.source==='agent'?'agent':'human'} prompt`),prompt);
+  for(const a of d.answers){const card=node('article','');card.className='card';card.append(node('h3','Answer '+a.choice),renderAnswer(a));out.append(card)}
+});
+
 async function init(){
   const path=location.pathname;
   document.querySelector(`nav a[href="${path}"]`)?.setAttribute('aria-current','page');
   if(path==='/admin'){$('#admin').hidden=false;await admin();return}
   if(path==='/results'){await showResults();return}
   $('#arena').hidden=false;
-  const d=await api('/api/status');$('#count').textContent=`${d.models} / 5 models`;
+  const d=await api('/api/status');$('#count').textContent=`${d.models} / 5 models`;cacheCount(d.cached_prompts);
   if(d.models<2){$('#promptForm button[type="submit"]').disabled=true;msg('Waiting for setup: the admin must add at least two models.')}
 }
 init().catch(e=>msg(e.message));

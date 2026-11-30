@@ -223,6 +223,37 @@ class ArenaTest(unittest.TestCase):
         rows=self.c.get('/ui/activity',params={'errors':True,'ref':ref}).json()['entries']
         self.assertEqual(len(rows),2);self.assertTrue(all('HTTP 400' in r['detail'] for r in rows))
 
+    def test_replay_consent_cache_and_read_only_access(self):
+        self.login();self.add(1);self.add(2)
+        self.assertIn('id="shareReplay" checked',self.c.get('/').text)
+        for extra in [{},{'share_replay':False}]:
+            r=self.c.post('/ui/rounds',json={'prompt':'do not store',**extra})
+            self.assertEqual(r.status_code,201)
+        self.assertEqual(self.c.get('/ui/replay').status_code,404)
+        stream=self.c.post('/ui/rounds/stream',json={'prompt':'private stream','share_replay':False})
+        self.assertEqual(json.loads(stream.text.splitlines()[-1])['type'],'result')
+        with self.assertLogs(arena.__name__,level='WARNING'):
+            self.assertEqual(self.c.post('/api/rounds',json={'prompt':'fail'}).status_code,502)
+        self.assertEqual(self.c.get('/api/status').json()['cached_prompts'],0)
+        stream=self.c.post('/ui/rounds/stream',json={'prompt':'shared comparison','share_replay':True})
+        original=json.loads(stream.text.splitlines()[-1])['round']
+        self.assertEqual(self.c.get('/ui/replay').status_code,404)  # same browser
+        agent=self.c.post('/api/rounds',json={'prompt':'public agent comparison'}).json()
+        self.assertEqual(self.c.get('/api/status').json()['cached_prompts'],1)
+        item=self.c.get('/ui/replay').json()
+        self.assertEqual((item['prompt'],item['source']),('public agent comparison','agent'))
+        self.assertNotIn('vote_token',item);self.assertNotIn('id',item)
+        self.assertEqual([(a['choice'],a['text']) for a in item['answers']],[(a['choice'],a['text']) for a in agent['answers']])
+        self.c.cookies.clear()
+        self.assertEqual(self.c.get('/api/status').json()['cached_prompts'],2)
+        with patch('arena.secrets.randbelow',return_value=0):
+            item=self.c.get('/ui/replay').json()
+        self.assertEqual((item['prompt'],item['source']),('shared comparison','human'))
+        self.assertEqual(item['answers'],original['answers'])
+        with arena.db() as c:
+            self.assertEqual(tuple(c.execute('SELECT count(*),count(winner) FROM rounds').fetchone()),(5,0))
+            self.assertEqual([r[0] for r in c.execute('SELECT prompt FROM replays ORDER BY id')],['shared comparison','public agent comparison'])
+
     def test_incomplete_and_malformed_replies(self):
         for raw in [b'not JSON',b'{"choices":[]}',b'{"choices":[{"message":{"content":null},"finish_reason":"content_filter"}]}']:
             with self.assertRaises(arena.CompletionError) as exc:
