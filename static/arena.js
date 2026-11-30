@@ -11,7 +11,7 @@ let roster, editing=null;
 function modelForm(model=null){
   editing=model;
   const f=$('#modelForm');f.reset();
-  for(const k of ['name','url','model']) f.elements[k].value=model?model[k]:'';
+  for(const k of ['name','url','model','tls_cert']) f.elements[k].value=model?model[k]:'';
   f.elements.name.readOnly=f.elements.model.readOnly=Boolean(model && roster.locked);
   f.elements.key.disabled=false;
   $('#modelHeading').textContent=model?'Edit '+model.name:'Add a model';

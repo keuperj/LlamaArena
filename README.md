@@ -24,6 +24,10 @@ Visit `http://127.0.0.1:8000/admin`. Enter the Linux password of the account run
 
 On `/admin`, **Test model** sends one short chat request using that model’s saved endpoint, provider ID, and key. It may incur provider charges but never creates a round, locks the roster, or changes results. **Edit settings** updates the existing entry. Before the roster locks, all fields are editable; afterward you can still repair the endpoint (it must serve the same model) and rotate or remove its key. Keys are never displayed. Leave the key blank to keep it, or select **Remove saved key** for a keyless provider. When changing an endpoint that has a saved key, explicitly enter its key again or remove it.
 
+### Self-signed HTTPS model endpoints
+
+In **Admin → Edit settings** (or when adding a model), paste the endpoint’s self-signed public certificate or its issuing CA’s public certificate into **Trusted TLS certificate**, including the PEM header and footer. Obtain it from the provider administrator through a trusted channel; do not paste a private key. Save and select **Test model**. Both tests and comparisons use this trust setting for that model only. The URL hostname or IP must still match the certificate, and the certificate must be valid. You can replace the certificate after roster lock or clear the field to restore normal HTTPS verification.
+
 ## Agent REST API
 
 Interactive schema: `/docs`; machine-readable schema: `/openapi.json`. No credentials needed to create a round. Each returned token authorizes exactly one ballot for that round. Keep it private.

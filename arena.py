@@ -6,6 +6,7 @@ import os
 import pwd
 import secrets
 import sqlite3
+import ssl
 import time
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager
@@ -48,6 +49,8 @@ async def lifespan(app):
         raise RuntimeError('LLAMAARENA_DATA must be private to the launching account (mode 0700).')
     with db() as c:
         c.executescript(SCHEMA)
+        if 'tls_cert' not in {row['name'] for row in c.execute('PRAGMA table_info(models)')}:
+            c.execute("ALTER TABLE models ADD COLUMN tls_cert TEXT NOT NULL DEFAULT ''")
     app.state.busy = 0
     app.state.sessions = {}
     app.state.attempts = deque()
@@ -88,6 +91,7 @@ class Model(Strict):
     url: str = Field(min_length=1, max_length=2048)
     model: str = Field(min_length=1, max_length=256)
     key: str = Field(default='', max_length=4096)
+    tls_cert: str = Field(default='', max_length=32768)
 
 class ModelEdit(Model):
     # Missing/null keeps the secret; an explicit empty string clears it.
@@ -144,12 +148,17 @@ async def logout(request: Request, response: Response):
 async def dashboard(request: Request):
     protected(request)
     with db() as c:
-        return {'owner': OWNER, 'models': [dict(m) for m in c.execute('SELECT id,name,model,url FROM models')], 'locked': bool(c.execute('SELECT 1 FROM rounds LIMIT 1').fetchone())}
+        return {'owner': OWNER, 'models': [dict(m) for m in c.execute('SELECT id,name,model,url,tls_cert FROM models')], 'locked': bool(c.execute('SELECT 1 FROM rounds LIMIT 1').fetchone())}
 
 def editable(c):
     c.execute('BEGIN IMMEDIATE')
     if app.state.busy or c.execute('SELECT 1 FROM rounds LIMIT 1').fetchone():
         raise HTTPException(409, 'Roster is locked for comparison.')
+
+def tls_verify(pem):
+    if not pem:
+        return True  # Use HTTPX's normal verification settings.
+    return ssl.create_default_context(cadata=pem)
 
 def model_settings(body):
     try:
@@ -159,6 +168,15 @@ def model_settings(body):
         valid = False
     if not valid or u.scheme not in {'http','https'} or u.username is not None or u.query or u.fragment or not body.model.strip() or not body.name.strip():
         raise HTTPException(422, 'Enter a model name, model ID and HTTP(S) base URL without credentials or query parameters.')
+    if body.tls_cert:
+        if u.scheme != 'https':
+            raise HTTPException(422, 'A trusted certificate requires an HTTPS endpoint.')
+        try:
+            if 'PRIVATE KEY' in body.tls_cert or not body.tls_cert.strip().startswith('-----BEGIN CERTIFICATE-----'):
+                raise ValueError
+            tls_verify(body.tls_cert)
+        except (ValueError, ssl.SSLError, TypeError):
+            raise HTTPException(422, 'Paste a public PEM certificate, not a private key or file path.')
     return body.name.strip(), body.url.rstrip('/'), body.model.strip()
 
 @app.post('/ui/models', status_code=201, include_in_schema=False)
@@ -170,7 +188,7 @@ async def add(body: Model, request: Request):
         if c.execute('SELECT count(*) FROM models').fetchone()[0] >= 5:
             raise HTTPException(409, 'Maximum five models.')
         try:
-            c.execute('INSERT INTO models(name,url,model,key) VALUES(?,?,?,?)',(*settings, body.key))
+            c.execute('INSERT INTO models(name,url,model,key,tls_cert) VALUES(?,?,?,?,?)',(*settings, body.key, body.tls_cert))
         except sqlite3.IntegrityError:
             raise HTTPException(409, 'Model name already in use.')
     return {'ok': True}
@@ -191,12 +209,15 @@ async def edit_model(mid: int, body: ModelEdit, request: Request):
         if app.state.busy:
             raise HTTPException(409, 'A comparison is running. Try again after it finishes.')
         if (name, model) != (old['name'], old['model']) and c.execute('SELECT 1 FROM rounds LIMIT 1').fetchone():
-            raise HTTPException(409, 'The roster is locked. Only the endpoint and API key can change.')
+            raise HTTPException(409, 'The roster is locked. Only connection settings can change.')
         if url != old['url'] and old['key'] and body.key is None:
             raise HTTPException(422, 'For a changed endpoint, enter its API key or select Remove saved key.')
         try:
-            c.execute('UPDATE models SET name=?,url=?,model=?,key=COALESCE(?,key) WHERE id=?',
-                      (name, url, model, body.key, mid))
+            cert = body.tls_cert if 'tls_cert' in body.model_fields_set else old['tls_cert']
+            if cert and urlsplit(url).scheme != 'https':
+                raise HTTPException(422, 'Clear the trusted certificate before switching to HTTP.')
+            c.execute('UPDATE models SET name=?,url=?,model=?,key=COALESCE(?,key),tls_cert=? WHERE id=?',
+                      (name, url, model, body.key, cert, mid))
         except sqlite3.IntegrityError:
             raise HTTPException(409, 'Model name already in use.')
     return {'ok': True}
@@ -213,6 +234,10 @@ async def remove(mid: int, request: Request):
 def status():
     with db() as c:
         return {'models': c.execute('SELECT count(*) FROM models').fetchone()[0], 'capacity': 5}
+
+async def model_answer(m, text, timeout):
+    async with httpx.AsyncClient(verify=tls_verify(m['tls_cert']), timeout=timeout, trust_env=False) as client:
+        return await answer(client, m, text)
 
 async def answer(client, m, text):
     url = m['url']
@@ -238,14 +263,14 @@ async def test_model(mid: int, request: Request):
         model = saved_model(c, mid)
     started = time.monotonic()
     try:
-        async with asyncio.timeout(30), httpx.AsyncClient(timeout=30, trust_env=False) as client:
-            await answer(client, model, 'Reply with just the word OK.')
+        async with asyncio.timeout(30):
+            await model_answer(model, 'Reply with just the word OK.', 30)
     except (TimeoutError, httpx.TimeoutException):
         raise HTTPException(504, 'Model test timed out.')
     except httpx.HTTPStatusError as exc:
         raise HTTPException(502, f'Provider returned HTTP {exc.response.status_code}. Check the endpoint, model ID and key.')
     except httpx.RequestError:
-        raise HTTPException(502, 'Could not contact the provider. Check the endpoint and connection.')
+        raise HTTPException(502, 'Could not contact the provider. Check the endpoint, connection and TLS certificate.')
     except (ValueError, KeyError, IndexError, TypeError, httpx.InvalidURL):
         raise HTTPException(502, 'Invalid endpoint, key encoding or chat completion response.')
     return {'ok': True, 'elapsed_ms': round((time.monotonic() - started) * 1000)}
@@ -262,9 +287,8 @@ async def compare(body, source):
     app.state.busy += 1
     try:
         secrets.SystemRandom().shuffle(models)
-        async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
-            async with asyncio.timeout(75):
-                replies = await asyncio.gather(*(answer(client,m,body.prompt) for m in models), return_exceptions=True)
+        async with asyncio.timeout(75):
+            replies = await asyncio.gather(*(model_answer(m,body.prompt,60) for m in models), return_exceptions=True)
         if any(isinstance(reply, BaseException) for reply in replies):
             raise HTTPException(502,'A model could not answer. No round was recorded.')
         rid, token = secrets.token_urlsafe(18), secrets.token_urlsafe(32)

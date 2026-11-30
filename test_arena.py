@@ -1,4 +1,6 @@
 import json
+import ssl
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -81,7 +83,7 @@ class ArenaTest(unittest.TestCase):
         self.assertEqual(self.c.post(path+'/test').status_code,200)  # saved key still works
         view=self.c.get('/ui/admin').json()
         self.assertFalse(view['locked'])
-        self.assertEqual(view['models'],[{'id':1,**fields}])
+        self.assertEqual(view['models'],[{'id':1,'tls_cert':'',**fields}])
         self.assertEqual(self.c.post('/ui/models/999/test').status_code,404)
         self.assertEqual(self.c.put('/ui/models/999',json=fields).status_code,404)
         self.assertEqual(self.c.put(path,json={**fields,'url':url+'/new'}).status_code,422)
@@ -97,6 +99,35 @@ class ArenaTest(unittest.TestCase):
         self.assertTrue(result['ok']);self.assertGreaterEqual(result['elapsed_ms'],0)
         with arena.db() as c:
             self.assertEqual(tuple(c.execute('SELECT count(*),count(winner) FROM rounds').fetchone()),(1,0))
+
+    def test_self_signed_https(self):
+        cert, key = arena.DATA/'provider.crt', arena.DATA/'provider.key'
+        subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1',
+                        '-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost',
+                        '-keyout',str(key),'-out',str(cert)], check=True, capture_output=True)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert,key)
+        server = ThreadingHTTPServer(('127.0.0.1',0), Provider)
+        server.socket = tls.wrap_socket(server.socket,server_side=True)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
+        self.login()
+        fields = {'name':'Local TLS','model':'local','url':f'https://localhost:{server.server_port}/v1','key':'private'}
+        self.assertEqual(self.c.post('/ui/models',json=fields).status_code,201)
+        path = '/ui/models/1'
+        self.assertEqual(self.c.post(path+'/test').status_code,502)
+        self.assertEqual(self.c.put(path,json={**fields,'tls_cert':key.read_text()}).status_code,422)
+        fields['tls_cert'] = cert.read_text()
+        self.assertEqual(self.c.put(path,json=fields).status_code,200)
+        self.assertEqual(self.c.post(path+'/test').status_code,200)
+        self.assertEqual(self.c.post('/ui/models',json={**fields,'name':'Other','tls_cert':''}).status_code,201)
+        self.assertEqual(self.c.post('/ui/models/2/test').status_code,502)  # no shared trust
+        self.c.delete('/ui/models/2'); self.add(2)
+        self.assertEqual(self.c.post('/api/rounds',json={'prompt':'test'}).status_code,201)
+        self.assertEqual(self.c.put(path,json={**fields,'url':fields['url'].replace('localhost','127.0.0.1')}).status_code,200)
+        self.assertEqual(self.c.post(path+'/test').status_code,502)  # hostname still checked
+        self.assertEqual(self.c.put(path,json={**fields,'tls_cert':''}).status_code,200)
+        self.assertEqual(self.c.post(path+'/test').status_code,502)
 
     def test_comparisons_and_publication(self):
         self.login()
